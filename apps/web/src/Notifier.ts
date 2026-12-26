@@ -50,6 +50,7 @@ import { BackgroundAudio } from "./audio/BackgroundAudio";
 import { type MatrixDispatcher } from "./dispatcher/dispatcher.ts";
 import { shouldShowComponent } from "./customisations/helpers/UIComponents";
 import { UIComponent } from "./settings/UIFeature";
+import { isP2PSignalEventType } from "./p2p/protocol";
 
 /*
  * Dispatches:
@@ -215,6 +216,8 @@ export default class Notifier extends TypedEventEmitter<keyof EmittedEvents, Emi
 
     public notificationMessageForEvent(ev: MatrixEvent): string | null {
         if (!this.sdkContext.client) return null;
+        // P2P 信令事件不产生通知文案
+        if (isP2PSignalEventType(ev.getType())) return null;
         const msgType = ev.getContent().msgtype;
         if (msgType && this.msgTypeHandlers.hasOwnProperty(msgType)) {
             return this.msgTypeHandlers[msgType](ev);
@@ -611,6 +614,8 @@ export default class Notifier extends TypedEventEmitter<keyof EmittedEvents, Emi
     // XXX: exported for tests
     public evaluateEvent(ev: MatrixEvent): void {
         if (!this.sdkContext.client) return;
+        // P2P 信令事件仅用于内部传输，不触发桌面通知或提示音
+        if (isP2PSignalEventType(ev.getType())) return;
         const roomId = ev.getRoomId()!;
         const room = this.sdkContext.client.getRoom(roomId);
         if (!room) {

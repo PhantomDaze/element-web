@@ -20,6 +20,7 @@ import { logger } from "matrix-js-sdk/src/logger";
 import shouldHideEvent from "./shouldHideEvent";
 import { haveRendererForEvent } from "./events/EventTileFactory";
 import { RoomNotifState, getRoomNotifsState } from "./RoomNotifs";
+import { isP2PSignalEventType } from "./p2p/protocol";
 
 /**
  * Returns true if this event arriving in a room should affect the room's
@@ -31,6 +32,10 @@ import { RoomNotifState, getRoomNotifsState } from "./RoomNotifs";
  */
 export function eventTriggersUnreadCount(client: MatrixClient, ev: MatrixEvent): boolean {
     if (ev.getSender() === client.getSafeUserId()) {
+        return false;
+    }
+    // P2P 信令事件不计入未读消息数
+    if (isP2PSignalEventType(ev.getType())) {
         return false;
     }
 

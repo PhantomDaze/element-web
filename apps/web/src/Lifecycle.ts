@@ -68,6 +68,7 @@ import { type URLParams } from "./vector/url_utils.ts";
 import { type OnLoggedInPayload } from "./dispatcher/payloads/OnLoggedInPayload.ts";
 import { clearUploadedMediaCache } from "./utils/UploadedMediaCache";
 import { CallStatusListener } from "./CallStatusListener.ts";
+import { fileTransferManager } from "./p2p/FileTransferManager";
 import { CallStore } from "./stores/CallStore.ts";
 import { ModuleApi } from "./modules/Api.ts";
 
@@ -1098,6 +1099,8 @@ async function startMatrixClient(
 
     DialogOpener.instance.prepare(client);
     SDKContextClass.instance.notifier.start();
+    // 启动 P2P 文件传输管理器，在任意房间监听 P2P 信令事件
+    fileTransferManager.start(client);
     UserActivity.sharedInstance().start();
     DMRoomMap.makeShared(client).start();
     IntegrationManagers.sharedInstance().startWatching();
@@ -1255,6 +1258,8 @@ export async function clearStorage(opts?: { deleteEverything?: boolean }): Promi
 export function stopMatrixClient(unsetClient = true): void {
     SDKContextClass.instance.legacyCallHandler.stop();
     SDKContextClass.instance.notifier.stop();
+    // 停止 P2P 管理器并清理进行中的传输、定时器与监听器
+    fileTransferManager.stop();
     UserActivity.sharedInstance().stop();
     SDKContextClass.instance.typingStore.reset();
     Presence.stop();

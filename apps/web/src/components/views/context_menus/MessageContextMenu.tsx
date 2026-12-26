@@ -41,6 +41,7 @@ import {
     ShareIcon,
     CopyIcon,
     TreeIcon,
+    TranslateIcon,
 } from "@vector-im/compound-design-tokens/assets/web/icons";
 import { copyPlainTextToClipboard } from "@element-hq/element-web-shared-utils";
 
@@ -64,6 +65,7 @@ import { createRedactEventDialog } from "../dialogs/ConfirmRedactDialog";
 import { ShareDialog } from "../dialogs/ShareDialog";
 import RoomContext, { TimelineRenderingType } from "../../../contexts/RoomContext";
 import EndPollDialog from "../dialogs/EndPollDialog";
+import AITranslateDialog from "../dialogs/AITranslateDialog";
 import { isPollEnded } from "../messages/MPollBody";
 import { type ViewRoomPayload } from "../../../dispatcher/payloads/ViewRoomPayload";
 import { type GetRelationsForEvent, type IEventTileOps } from "../rooms/EventTile";
@@ -80,6 +82,8 @@ import { type ShowThreadPayload } from "../../../dispatcher/payloads/ShowThreadP
 import { CardContext } from "../right_panel/context";
 import PinningUtils from "../../../utils/PinningUtils";
 import PosthogTrackers from "../../../PosthogTrackers.ts";
+import { isTranslatableEvent } from "../../../ai/translate";
+import P2PSendFileMenuOption from "../../../p2p/P2PSendFileMenuOption";
 
 interface IReplyInThreadButton {
     mxEvent: MatrixEvent;
@@ -313,6 +317,12 @@ export default class MessageContextMenu extends React.Component<IProps, IState> 
         this.closeMenu();
     };
 
+    private onTranslateClick = (): void => {
+        const { mxEvent } = this.props;
+        Modal.createDialog(AITranslateDialog, { mxEvent });
+        this.closeMenu();
+    };
+
     private onPinClick = (isPinned: boolean): void => {
         // Pin or unpin in background
         void PinningUtils.pinOrUnpinEvent(MatrixClientPeg.safeGet(), this.props.mxEvent);
@@ -512,6 +522,23 @@ export default class MessageContextMenu extends React.Component<IProps, IState> 
                 />
             );
         }
+
+        let translateButton: JSX.Element | undefined;
+        if (isTranslatableEvent(mxEvent)) {
+            translateButton = (
+                <IconizedContextMenuOption
+                    icon={<TranslateIcon />}
+                    label={_t("neboer|translate|title")}
+                    onClick={this.onTranslateClick}
+                />
+            );
+        }
+
+        // P2P 发送文件仅对已加密的 1:1 房间生效；组件内部会再次校验房间是否符合条件
+        const roomId = mxEvent.getRoomId();
+        const p2pSendFileButton = roomId ? (
+            <P2PSendFileMenuOption roomId={roomId} closeMenu={this.closeMenu} />
+        ) : undefined;
 
         // This is specifically not behind the developerMode flag to give people insight into the Matrix
         const viewSourceButton = (
@@ -762,6 +789,8 @@ export default class MessageContextMenu extends React.Component<IProps, IState> 
                 {openInMapSiteButton}
                 {endPollButton}
                 {forwardButton}
+                {translateButton}
+                {p2pSendFileButton}
                 {permalinkButton}
                 {reportEventButton}
                 {externalURLButton}

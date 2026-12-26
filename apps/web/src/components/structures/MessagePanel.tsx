@@ -37,6 +37,7 @@ import { Action } from "../../dispatcher/actions";
 import { getEventDisplayInfo } from "../../utils/EventRenderingUtils";
 import { type IReadReceiptPosition } from "../views/rooms/ReadReceiptMarker";
 import { haveRendererForEvent } from "../../events/EventTileFactory";
+import { isP2PSignalEventType } from "../../p2p/protocol";
 import { ModuleApi } from "../../modules/Api";
 import type { MessageRenderInfo } from "../../modules/customComponentApi";
 import { editorRoomKey } from "../../Editing";
@@ -461,6 +462,11 @@ export default class MessagePanel extends React.Component<IProps, IState> {
 
     // TODO: Implement granular (per-room) hide options
     public shouldShowEvent(ev: WrappedEvent, forceHideEvents = false): boolean {
+        // P2P 文件传输信令事件始终不渲染，即使开启了“显示隐藏事件”
+        if (isP2PSignalEventType(ev.event.getType())) {
+            return false;
+        }
+
         if (this.props.hideThreadedMessages && this.props.room) {
             const { shouldLiveInRoom } = this.props.room.eventShouldLiveIn(ev.event, this.props.events);
             if (!shouldLiveInRoom) {

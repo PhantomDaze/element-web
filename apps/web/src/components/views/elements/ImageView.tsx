@@ -13,6 +13,7 @@ import FocusLock from "react-focus-lock";
 import { type MatrixEvent } from "matrix-js-sdk/src/matrix";
 import {
     CloseIcon,
+    DocumentIcon,
     DownloadIcon,
     ImageErrorIcon,
     OverflowHorizontalIcon,
@@ -43,6 +44,8 @@ import { type ViewRoomPayload } from "../../../dispatcher/payloads/ViewRoomPaylo
 import { KeyBindingAction } from "../../../accessibility/KeyboardShortcuts";
 import { getKeyBindingsManager } from "../../../KeyBindingsManager";
 import { presentableTextForFile } from "../../../utils/FileUtils";
+import Modal from "../../../Modal";
+import AIOCRDialog from "../dialogs/AIOCRDialog";
 import AccessibleButton from "./AccessibleButton";
 import MediaProcessingError from "../messages/shared/MediaProcessingError";
 import { useDownloadMedia } from "../../../hooks/useDownloadMedia.ts";
@@ -379,6 +382,17 @@ export default class ImageView extends React.Component<IProps, IState> {
         this.setZoomAndRotation(cur + 90);
     };
 
+    private onRecogniseTextClick = (): void => {
+        // 图片不可用时按钮不会出现，这里再做一次防御性检查
+        if (!this.props.src) return;
+        // 打开 OCR 弹窗但不关闭当前查看器
+        Modal.createDialog(AIOCRDialog, {
+            src: this.props.src,
+            mxEvent: this.props.mxEvent,
+            name: this.props.name,
+        });
+    };
+
     private onOpenContextMenu = (): void => {
         this.setState({
             contextMenuDisplayed: true,
@@ -651,6 +665,15 @@ export default class ImageView extends React.Component<IProps, IState> {
                         >
                             <RotateRightIcon />
                         </AccessibleButton>
+                        {Boolean(this.props.src) && (
+                            <AccessibleButton
+                                className="mx_ImageView_button"
+                                title={_t("neboer|ocr|button")}
+                                onClick={this.onRecogniseTextClick}
+                            >
+                                <DocumentIcon />
+                            </AccessibleButton>
+                        )}
                         <DownloadButton
                             url={this.props.src ?? ""}
                             fileName={this.props.name}

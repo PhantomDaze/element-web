@@ -12,6 +12,7 @@ import { KnownMembership } from "matrix-js-sdk/src/types";
 import SettingsStore from "./settings/SettingsStore";
 import { type IRoomState } from "./components/structures/RoomView";
 import { type SettingKey } from "./settings/Settings.tsx";
+import { isP2PSignalEventType } from "./p2p/protocol";
 
 interface IDiff {
     isMemberEvent: boolean;
@@ -50,6 +51,9 @@ function memberEventDiff(ev: MatrixEvent): IDiff {
  *     hitting the settings store
  */
 export default function shouldHideEvent(ev: MatrixEvent, ctx?: IRoomState): boolean {
+    // 始终隐藏 P2P 文件传输的内部信令事件
+    if (isP2PSignalEventType(ev.getType())) return true;
+
     // Hide all poll end events
     if (M_POLL_END.matches(ev.getType())) return true;
 

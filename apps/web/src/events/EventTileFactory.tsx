@@ -43,6 +43,7 @@ import { MatrixClientPeg } from "../MatrixClientPeg";
 import { useMatrixClientContext } from "../contexts/MatrixClientContext";
 import { WidgetType } from "../widgets/WidgetType";
 import { hasText } from "../TextForEvent";
+import { isP2PSignalEventType } from "../p2p/protocol";
 import { getMessageModerationState, MessageModerationState } from "../utils/EventUtils";
 import { shouldDisplayAsBeaconTile } from "../utils/beacon/timeline";
 import { type IBodyProps } from "../components/views/messages/IBodyProps";
@@ -288,6 +289,11 @@ export function pickFactory(
     asHiddenEv?: boolean,
 ): Factory | undefined {
     const evType = mxEvent.getType(); // cache this to reduce call stack execution hits
+
+    // P2P 文件传输信令事件永远不进入时间线，即使开启了显示隐藏事件
+    if (isP2PSignalEventType(evType)) {
+        return undefined;
+    }
 
     // Note: we avoid calling SettingsStore unless absolutely necessary - this code is on the critical path.
 
