@@ -40,6 +40,8 @@ import dispatcher from "../../../dispatcher/dispatcher";
 import SettingsStore from "../../../settings/SettingsStore";
 import { ReadPinsEventId } from "../right_panel/types";
 import { Action } from "../../../dispatcher/actions";
+import Modal from "../../../Modal";
+import { TodoAssignDialog } from "../dialogs/TodoAssignDialog";
 import { ScopedRoomContextProvider } from "../../../contexts/ScopedRoomContext.tsx";
 import { MultiSelectContext, type MultiSelectContextValue } from "../../../contexts/MultiSelectContext";
 import { MultiSelectAction } from "../../../models/MultiSelect";
@@ -389,6 +391,126 @@ describe("MessageContextMenu", () => {
                     }),
                 );
             });
+        });
+    });
+
+    describe("todo assignment", () => {
+        it("shows assign as todo option for text messages and opens the dialog on click", () => {
+            const mxEvent = new MatrixEvent({
+                type: EventType.RoomMessage,
+                content: createMessageEventContent("hello"),
+                room_id: roomId,
+            });
+            const onFinished = vi.fn();
+            const createDialogSpy = vi.spyOn(Modal, "createDialog").mockReturnValue({
+                close: vi.fn(),
+                finished: Promise.resolve([]),
+            });
+
+            try {
+                createMenu(mxEvent, { onFinished });
+
+                const menuItem = screen.getByRole("menuitem", { name: "Assign as todo" });
+                fireEvent.click(menuItem);
+
+                expect(createDialogSpy).toHaveBeenCalledWith(TodoAssignDialog, { mxEvent });
+                expect(onFinished).toHaveBeenCalled();
+            } finally {
+                createDialogSpy.mockRestore();
+            }
+        });
+
+        it("does not show assign as todo option for undecrypted encrypted events", () => {
+            const encryptedEvent = new MatrixEvent({
+                type: EventType.RoomMessageEncrypted,
+                content: {
+                    algorithm: "m.megolm.v1.aes-sha2",
+                    ciphertext: "encrypted",
+                    device_id: "DEVICE",
+                    sender_key: "KEY",
+                    session_id: "SESSION",
+                },
+                room_id: roomId,
+            });
+
+            createMenu(encryptedEvent);
+
+            expect(screen.queryByRole("menuitem", { name: "Assign as todo" })).toBeFalsy();
+        });
+
+        it("does not show assign as todo option for non-text messages", () => {
+            const eventContent = {
+                msgtype: "m.image",
+                body: "image.png",
+                url: "mxc://server/image",
+            };
+
+            createMenuWithContent(eventContent);
+
+            expect(screen.queryByRole("menuitem", { name: "Assign as todo" })).toBeFalsy();
+        });
+
+        it("does not show assign as todo option for redacted messages", () => {
+            const redactedEvent = new MatrixEvent({
+                type: EventType.RoomMessage,
+                content: createMessageEventContent("hello"),
+                room_id: roomId,
+                unsigned: {
+                    redacted_because: {
+                        type: EventType.RoomRedaction,
+                        content: {},
+                    } as any,
+                },
+            });
+
+            createMenu(redactedEvent);
+
+            expect(screen.queryByRole("menuitem", { name: "Assign as todo" })).toBeFalsy();
+        });
+
+        it("does not show assign as todo option for edit replacement events", () => {
+            const editContent = {
+                ...createMessageEventContent("* edited"),
+                "m.relates_to": {
+                    rel_type: "m.replace",
+                    event_id: "$original",
+                },
+            };
+
+            createMenuWithContent(editContent);
+
+            expect(screen.queryByRole("menuitem", { name: "Assign as todo" })).toBeFalsy();
+        });
+
+        it("does not show assign as todo option for whitespace-only message bodies", () => {
+            createMenuWithContent(createMessageEventContent("   \n\t "));
+
+            expect(screen.queryByRole("menuitem", { name: "Assign as todo" })).toBeFalsy();
+        });
+
+        it("shows assign as todo option for decrypted encrypted text messages", () => {
+            const encryptedEvent = new MatrixEvent({
+                type: EventType.RoomMessageEncrypted,
+                content: {
+                    algorithm: "m.megolm.v1.aes-sha2",
+                    ciphertext: "encrypted",
+                    device_id: "DEVICE",
+                    sender_key: "KEY",
+                    session_id: "SESSION",
+                },
+                room_id: roomId,
+            });
+            // 模拟解密成功后的明文内容
+            Object.assign(encryptedEvent, {
+                clearEvent: {
+                    type: EventType.RoomMessage,
+                    content: createMessageEventContent("decrypted hello"),
+                },
+            });
+
+            createMenu(encryptedEvent);
+
+            expect(screen.getByRole("menuitem", { name: "Assign as todo" })).toBeTruthy();
         });
     });
 

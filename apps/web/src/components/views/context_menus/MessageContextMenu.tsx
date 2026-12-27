@@ -42,6 +42,7 @@ import {
     CopyIcon,
     TreeIcon,
     TranslateIcon,
+    ListBulletedIcon,
 } from "@vector-im/compound-design-tokens/assets/web/icons";
 import { copyPlainTextToClipboard } from "@element-hq/element-web-shared-utils";
 
@@ -66,6 +67,7 @@ import { ShareDialog } from "../dialogs/ShareDialog";
 import RoomContext, { TimelineRenderingType } from "../../../contexts/RoomContext";
 import EndPollDialog from "../dialogs/EndPollDialog";
 import AITranslateDialog from "../dialogs/AITranslateDialog";
+import { TodoAssignDialog } from "../dialogs/TodoAssignDialog";
 import { isPollEnded } from "../messages/MPollBody";
 import { type ViewRoomPayload } from "../../../dispatcher/payloads/ViewRoomPayload";
 import { type GetRelationsForEvent, type IEventTileOps } from "../rooms/EventTile";
@@ -84,6 +86,7 @@ import PinningUtils from "../../../utils/PinningUtils";
 import PosthogTrackers from "../../../PosthogTrackers.ts";
 import { isTranslatableEvent } from "../../../ai/translate";
 import P2PSendFileMenuOption from "../../../p2p/P2PSendFileMenuOption";
+import { isTodoAssignableEvent } from "../../../todo/todo";
 
 interface IReplyInThreadButton {
     mxEvent: MatrixEvent;
@@ -323,6 +326,12 @@ export default class MessageContextMenu extends React.Component<IProps, IState> 
         this.closeMenu();
     };
 
+    private onAssignTodoClick = (): void => {
+        const { mxEvent } = this.props;
+        Modal.createDialog(TodoAssignDialog, { mxEvent });
+        this.closeMenu();
+    };
+
     private onPinClick = (isPinned: boolean): void => {
         // Pin or unpin in background
         void PinningUtils.pinOrUnpinEvent(MatrixClientPeg.safeGet(), this.props.mxEvent);
@@ -530,6 +539,18 @@ export default class MessageContextMenu extends React.Component<IProps, IState> 
                     icon={<TranslateIcon />}
                     label={_t("neboer|translate|title")}
                     onClick={this.onTranslateClick}
+                />
+            );
+        }
+
+        // 仅文本类且已解密的可读消息可被分派为待办
+        let assignTodoButton: JSX.Element | undefined;
+        if (isTodoAssignableEvent(mxEvent)) {
+            assignTodoButton = (
+                <IconizedContextMenuOption
+                    icon={<ListBulletedIcon />}
+                    label={_t("neboer|todo|menu_label")}
+                    onClick={this.onAssignTodoClick}
                 />
             );
         }
@@ -790,6 +811,7 @@ export default class MessageContextMenu extends React.Component<IProps, IState> 
                 {endPollButton}
                 {forwardButton}
                 {translateButton}
+                {assignTodoButton}
                 {p2pSendFileButton}
                 {permalinkButton}
                 {reportEventButton}
