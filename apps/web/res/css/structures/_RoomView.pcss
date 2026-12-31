@@ -77,6 +77,17 @@ Please see LICENSE files in the repository root for full details.
     }
 }
 
+.mx_RoomView_searchError {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    color: var(--cpd-color-text-critical-primary);
+    font-size: $font-15px;
+    line-height: $font-22px;
+    text-align: center;
+}
+
 .mx_RoomView_body {
     display: flex;
     flex-direction: column;
@@ -160,6 +171,34 @@ Please see LICENSE files in the repository root for full details.
     a {
         text-decoration: none;
         color: inherit;
+    }
+
+    .mx_RoomSearchView_coverage {
+        padding: 0 16px 8px;
+        font-size: $font-13px;
+        color: var(--cpd-color-text-secondary);
+    }
+
+    .mx_RoomSearchView_emptyExplanation {
+        max-width: 420px;
+        margin: 8px auto 0;
+        font-size: $font-13px;
+        color: var(--cpd-color-text-secondary);
+    }
+
+    .mx_RoomSearchView_error {
+        margin: 0 0 8px;
+        padding: 8px 16px;
+        color: var(--cpd-color-text-critical-primary);
+        font-size: $font-13px;
+        line-height: $font-20px;
+    }
+
+    .mx_RoomSearchView_filterHint {
+        padding: 0 16px 8px;
+        font-size: $font-13px;
+        line-height: $font-20px;
+        color: var(--cpd-color-text-secondary);
     }
 }
 

@@ -8,11 +8,12 @@ Please see LICENSE files in the repository root for full details.
 // @vitest-environment happy-dom
 
 import { vi, describe, it, expect, beforeEach, afterEach } from "vitest";
-import { type IResultRoomEvents } from "matrix-js-sdk/src/matrix";
+import { type IResultRoomEvents, SearchOrderBy } from "matrix-js-sdk/src/matrix";
 import { createTestClient } from "test-utils";
 
-import eventSearch from "./Searching";
+import eventSearch, { searchPagination } from "./Searching";
 import EventIndexPeg from "./indexing/EventIndexPeg";
+import { type SearchFilters } from "./utils/SearchFilters";
 
 describe("Searching", () => {
     const mockClient = createTestClient();
@@ -260,6 +261,225 @@ describe("Searching", () => {
 
             const thirdMainEvent = mockSearchResults.results![2].result as unknown as Record<string, unknown>;
             expect(thirdMainEvent.state_key).toBeUndefined();
+        });
+    });
+
+    describe("server-side search filters", () => {
+        const filters: SearchFilters = {
+            sender: "@alice:example.org",
+            msgtypes: ["m.image", "m.text"],
+            dateFrom: "2024-05-10",
+            dateTo: "2024-05-12",
+        };
+
+        const expectedFilter = {
+            limit: 10,
+            rooms: ["!room:server"],
+            sender: "@alice:example.org",
+            msgtypes: ["m.text", "m.image"],
+            origin_server_ts: {
+                from: new Date(2024, 4, 10, 0, 0, 0, 0).getTime(),
+                to: new Date(2024, 4, 13, 0, 0, 0, 0).getTime() - 1,
+            },
+        };
+
+        function mockSearchResponse(nextBatch?: string) {
+            return {
+                search_categories: {
+                    room_events: {
+                        count: 1,
+                        results: [],
+                        highlights: ["hello"],
+                        ...(nextBatch ? { next_batch: nextBatch } : {}),
+                    },
+                },
+            };
+        }
+
+        beforeEach(() => {
+            vi.spyOn(EventIndexPeg, "get").mockReturnValue(null);
+        });
+
+        it("sends sender, msgtypes, date range and room in the search filter", async () => {
+            const client = createTestClient();
+            vi.mocked(client.search).mockResolvedValue(mockSearchResponse("cursor-1"));
+            vi.mocked(client.processRoomEventsSearch).mockImplementation((searchResults, response) => {
+                searchResults.next_batch = response.search_categories.room_events.next_batch;
+                searchResults.count = response.search_categories.room_events.count;
+                return searchResults as any;
+            });
+
+            const results = await eventSearch(client, "hello", "!room:server", undefined, filters);
+
+            expect(client.search).toHaveBeenCalledTimes(1);
+            expect(client.search).toHaveBeenCalledWith(
+                {
+                    body: {
+                        search_categories: {
+                            room_events: {
+                                search_term: "hello",
+                                filter: expectedFilter,
+                                order_by: SearchOrderBy.Recent,
+                                event_context: {
+                                    before_limit: 1,
+                                    after_limit: 1,
+                                    include_profile: true,
+                                },
+                            },
+                        },
+                    },
+                },
+                undefined,
+            );
+            // 查询体保留在结果中，供 next_batch 分页复用
+            expect(results._query?.search_categories.room_events.filter).toEqual(expectedFilter);
+        });
+
+        it("retains the active filters when paginating with next_batch", async () => {
+            const client = createTestClient();
+            vi.mocked(client.search).mockResolvedValue(mockSearchResponse("cursor-1"));
+            vi.mocked(client.processRoomEventsSearch).mockImplementation((searchResults, response) => {
+                searchResults.next_batch = response.search_categories.room_events.next_batch;
+                searchResults.count = response.search_categories.room_events.count;
+                return searchResults as any;
+            });
+            // 模拟 SDK 的 backPaginateRoomEventsSearch：复用 _query 并携带 next_batch
+            const backPaginate = vi.fn(async (searchResults: any) => {
+                const response = await client.search(
+                    {
+                        body: searchResults._query,
+                        next_batch: searchResults.next_batch,
+                    },
+                    searchResults.abortSignal,
+                );
+                return client.processRoomEventsSearch(searchResults, response as any);
+            });
+            (client as any).backPaginateRoomEventsSearch = backPaginate;
+
+            const results = await eventSearch(client, "hello", "!room:server", undefined, filters);
+            await searchPagination(client, results);
+
+            expect(backPaginate).toHaveBeenCalledWith(results);
+            expect(client.search).toHaveBeenCalledTimes(2);
+            expect(client.search).toHaveBeenLastCalledWith(
+                {
+                    body: expect.objectContaining({
+                        search_categories: {
+                            room_events: expect.objectContaining({
+                                search_term: "hello",
+                                filter: expectedFilter,
+                            }),
+                        },
+                    }),
+                    next_batch: "cursor-1",
+                },
+                undefined,
+            );
+        });
+
+        it("starts a fresh request without a cursor when filters change", async () => {
+            const client = createTestClient();
+            vi.mocked(client.search).mockResolvedValue(mockSearchResponse("cursor-1"));
+            vi.mocked(client.processRoomEventsSearch).mockImplementation((searchResults, response) => {
+                searchResults.next_batch = response.search_categories.room_events.next_batch;
+                searchResults.count = response.search_categories.room_events.count;
+                return searchResults as any;
+            });
+
+            await eventSearch(client, "hello", "!room:server", undefined, filters);
+            const changedFilters: SearchFilters = {
+                sender: "@bob:example.org",
+                msgtypes: [],
+                dateFrom: null,
+                dateTo: null,
+            };
+            await eventSearch(client, "hello", "!room:server", undefined, changedFilters);
+
+            expect(client.search).toHaveBeenCalledTimes(2);
+            // 新筛选的首次请求不携带旧 next_batch（重置分页）
+            const secondCall = vi.mocked(client.search).mock.calls[1][0];
+            expect(secondCall).not.toHaveProperty("next_batch");
+            expect(secondCall.body.search_categories.room_events.filter).toEqual({
+                limit: 10,
+                rooms: ["!room:server"],
+                sender: "@bob:example.org",
+            });
+        });
+
+        it("applies filters to the server side of combined all-rooms searches", async () => {
+            const client = createTestClient();
+            const mockEventIndex = {
+                search: vi.fn().mockResolvedValue({ count: 0, results: [], highlights: [] }),
+            };
+            vi.spyOn(EventIndexPeg, "get").mockReturnValue(mockEventIndex as any);
+            vi.mocked(client.search).mockResolvedValue(mockSearchResponse("server-cursor"));
+            vi.mocked(client.processRoomEventsSearch).mockImplementation((searchResults) => searchResults as any);
+
+            const results = await eventSearch(client, "hello", undefined, undefined, filters);
+
+            expect(client.search).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    body: expect.objectContaining({
+                        search_categories: {
+                            room_events: expect.objectContaining({
+                                filter: {
+                                    limit: 10,
+                                    sender: "@alice:example.org",
+                                    msgtypes: ["m.text", "m.image"],
+                                    origin_server_ts: expectedFilter.origin_server_ts,
+                                },
+                            }),
+                        },
+                    }),
+                }),
+                undefined,
+            );
+            expect(results._query?.search_categories.room_events.filter).toEqual({
+                limit: 10,
+                sender: "@alice:example.org",
+                msgtypes: ["m.text", "m.image"],
+                origin_server_ts: expectedFilter.origin_server_ts,
+            });
+        });
+
+        it("retains active filters when paginating combined all-rooms searches", async () => {
+            const client = createTestClient();
+            const mockEventIndex = {
+                search: vi.fn().mockResolvedValue({ count: 0, results: [], highlights: [] }),
+            };
+            vi.spyOn(EventIndexPeg, "get").mockReturnValue(mockEventIndex as any);
+            vi.mocked(client.search).mockResolvedValue(mockSearchResponse("server-cursor"));
+            vi.mocked(client.processRoomEventsSearch).mockImplementation((searchResults: any, response: any) => {
+                searchResults.next_batch = response.search_categories.room_events.next_batch;
+                searchResults.count = response.search_categories.room_events.count;
+                return searchResults;
+            });
+
+            const results = await eventSearch(client, "hello", undefined, undefined, filters);
+            expect(client.search).toHaveBeenCalledTimes(1);
+
+            await searchPagination(client, results);
+
+            expect(client.search).toHaveBeenCalledTimes(2);
+            expect(client.search).toHaveBeenLastCalledWith(
+                expect.objectContaining({
+                    body: expect.objectContaining({
+                        search_categories: {
+                            room_events: expect.objectContaining({
+                                search_term: "hello",
+                                filter: {
+                                    limit: 10,
+                                    sender: "@alice:example.org",
+                                    msgtypes: ["m.text", "m.image"],
+                                    origin_server_ts: expectedFilter.origin_server_ts,
+                                },
+                            }),
+                        },
+                    }),
+                    next_batch: "server-cursor",
+                }),
+                undefined,
+            );
         });
     });
 });

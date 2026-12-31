@@ -11,6 +11,12 @@ import { logger } from "matrix-js-sdk/src/logger";
 
 import EventIndexPeg from "../../../indexing/EventIndexPeg";
 import type EventIndex from "../../../indexing/EventIndex";
+import {
+    getLocalIndexStatus,
+    isIndexIncompleteForSearch,
+    LocalIndexStatus,
+    readLocalIndexSnapshot,
+} from "../../../indexing/SearchCoverage";
 import { SearchScope } from "../../../Searching";
 import { _t } from "../../../languageHandler";
 import SdkConfig from "../../../SdkConfig";
@@ -70,9 +76,8 @@ function useIsIndexIncomplete(index: EventIndex | null, scope?: SearchScope, roo
         const { crawlingRooms } = index.crawlingRooms();
         // Fall back to the global check when we don't know which room is being searched: the room
         // id may still be undefined while a room alias is being resolved.
-        const roomScoped = scope === SearchScope.Room && roomId !== undefined;
         return {
-            relevant: roomScoped ? crawlingRooms.has(roomId) : crawlingRooms.size > 0,
+            relevant: isIndexIncompleteForSearch({ scope, roomId, crawlingRooms }),
             anyOutstanding: crawlingRooms.size > 0,
         };
     }, [index, scope, roomId]);
@@ -99,9 +104,10 @@ function useIsIndexIncomplete(index: EventIndex | null, scope?: SearchScope, roo
 
         const update = async (): Promise<void> => {
             const current = ++generation;
-            const { relevant, anyOutstanding } = readCheckpoints();
+            const { crawlingRooms } = index.crawlingRooms();
+            const anyOutstanding = crawlingRooms.size > 0;
 
-            if (relevant) {
+            if (isIndexIncompleteForSearch({ scope, roomId, crawlingRooms })) {
                 setIncomplete(true);
                 return;
             }
@@ -113,7 +119,9 @@ function useIsIndexIncomplete(index: EventIndex | null, scope?: SearchScope, roo
             // Nothing is queued for this room yet, but the index may hold nothing for it at all.
             // `undefined` means there is no index manager to ask, which is not evidence either way.
             const indexed = await index.isRoomIndexed(roomId);
-            if (current === generation) setIncomplete(indexed === false);
+            if (current === generation) {
+                setIncomplete(isIndexIncompleteForSearch({ scope, roomId, crawlingRooms, roomIndexed: indexed }));
+            }
         };
 
         const onChangedCheckpoint = (): void => {
@@ -137,48 +145,101 @@ export default function SearchWarning({ isRoomEncrypted, kind, showLogo = true, 
     const eventIndex = EventIndexPeg.get();
     const indexIncomplete = useIsIndexIncomplete(eventIndex, scope, roomId);
 
-    if (!isRoomEncrypted) return <></>;
+    // 文件警告仅针对加密房间；所有房间搜索的搜索警告即使当前房间未加密也适用，
+    // 因为搜索范围仍包含加密房间。
+    const appliesToEncryptedScope =
+        kind === WarningKind.Search ? isRoomEncrypted || scope === SearchScope.All : isRoomEncrypted;
+    if (!appliesToEncryptedScope) return <></>;
 
-    if (eventIndex) {
-        // The index is still missing history for this search, so it may silently return partial
-        // results (#32253). Warn the user.
-        if (indexIncomplete && kind === WarningKind.Search) {
-            // This warning appears dynamically while a search panel is already open (the crawler
-            // finishes draining mid-session), so mark it as a polite live region for screen readers.
+    const renderSettingsLink = (sub: string): JSX.Element => (
+        <AccessibleButton
+            kind="link_inline"
+            onClick={(evt: ButtonEvent) => {
+                evt.preventDefault();
+                dis.dispatch({
+                    action: Action.ViewUserSettings,
+                    initialTabId: UserTab.Security,
+                });
+            }}
+        >
+            {sub}
+        </AccessibleButton>
+    );
+
+    const status = getLocalIndexStatus(readLocalIndexSnapshot());
+    const allRooms = scope === SearchScope.All;
+
+    if (kind === WarningKind.Search) {
+        if (status === LocalIndexStatus.Available) {
+            // The index is still missing history for this search, so it may silently return partial
+            // results (#32253). Warn the user.
+            if (indexIncomplete) {
+                // This warning appears dynamically while a search panel is already open (the crawler
+                // finishes draining mid-session), so mark it as a polite live region for screen readers.
+                return (
+                    <div className="mx_SearchWarning" role="status">
+                        <span>{_t("seshat|warning_kind_search_partial")}</span>
+                    </div>
+                );
+            }
+            return <></>;
+        }
+
+        if (status === LocalIndexStatus.Error) {
+            if (allRooms) {
+                return (
+                    <div className="mx_SearchWarning">
+                        {_t("seshat|warning_kind_search_error_all", {}, { a: renderSettingsLink })}
+                    </div>
+                );
+            }
             return (
-                <div className="mx_SearchWarning" role="status">
-                    <span>{_t("seshat|warning_kind_search_partial")}</span>
+                <div className="mx_SearchWarning">{_t("seshat|error_initialising", {}, { a: renderSettingsLink })}</div>
+            );
+        }
+
+        if (status === LocalIndexStatus.Disabled) {
+            return (
+                <div className="mx_SearchWarning">
+                    {_t(
+                        allRooms ? "seshat|warning_kind_search_disabled_all" : "seshat|warning_kind_search_disabled",
+                        {},
+                        { a: renderSettingsLink },
+                    )}
                 </div>
             );
         }
-        return <></>;
-    }
 
-    if (EventIndexPeg.error) {
-        return (
-            <div className="mx_SearchWarning">
-                {_t(
-                    "seshat|error_initialising",
-                    {},
-                    {
-                        a: (sub) => (
-                            <AccessibleButton
-                                kind="link_inline"
-                                onClick={(evt: ButtonEvent) => {
-                                    evt.preventDefault();
-                                    dis.dispatch({
-                                        action: Action.ViewUserSettings,
-                                        initialTabId: UserTab.Security,
-                                    });
-                                }}
-                            >
-                                {sub}
-                            </AccessibleButton>
-                        ),
-                    },
-                )}
-            </div>
-        );
+        if (status === LocalIndexStatus.NotReady) {
+            return (
+                <div className="mx_SearchWarning">
+                    {_t(allRooms ? "seshat|warning_kind_search_not_ready_all" : "seshat|warning_kind_search_not_ready")}
+                </div>
+            );
+        }
+
+        if (status === LocalIndexStatus.NotInstalled) {
+            // 桌面端缺少可选本地搜索组件时，不应再提示“使用桌面 App”。
+            return (
+                <div className="mx_SearchWarning">
+                    {_t(
+                        allRooms
+                            ? "seshat|warning_kind_search_not_installed_all"
+                            : "seshat|warning_kind_search_not_installed",
+                    )}
+                </div>
+            );
+        }
+
+        // LocalIndexStatus.Unsupported falls through to the existing desktop/brand warning below;
+        // for all-rooms searches it additionally states that server search still covers
+        // unencrypted messages.
+    } else if (status === LocalIndexStatus.Available) {
+        return <></>;
+    } else if (status === LocalIndexStatus.Error) {
+        return <div className="mx_SearchWarning">{_t("seshat|error_initialising", {}, { a: renderSettingsLink })}</div>;
+    } else if (status === LocalIndexStatus.NotInstalled) {
+        return <div className="mx_SearchWarning">{_t("seshat|warning_kind_files_not_installed")}</div>;
     }
 
     const brand = SdkConfig.get("brand");
@@ -205,7 +266,7 @@ export default function SearchWarning({ isRoomEncrypted, kind, showLogo = true, 
                 break;
             case WarningKind.Search:
                 text = _t(
-                    "seshat|warning_kind_search_app",
+                    allRooms ? "seshat|warning_kind_search_all_app" : "seshat|warning_kind_search_app",
                     {},
                     {
                         a: (sub) => (
@@ -223,7 +284,7 @@ export default function SearchWarning({ isRoomEncrypted, kind, showLogo = true, 
                 text = _t("seshat|warning_kind_files", { brand });
                 break;
             case WarningKind.Search:
-                text = _t("seshat|warning_kind_search", { brand });
+                text = _t(allRooms ? "seshat|warning_kind_search_all" : "seshat|warning_kind_search", { brand });
                 break;
         }
     }

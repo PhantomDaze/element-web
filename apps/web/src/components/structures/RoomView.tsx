@@ -124,6 +124,8 @@ import { isVideoRoom } from "../../utils/video-rooms";
 import { SDKContext } from "../../contexts/SDKContext";
 import { RoomSearchView } from "./RoomSearchView";
 import eventSearch, { type SearchInfo, SearchScope } from "../../Searching";
+import { canSubmitSearchFilters, createDefaultSearchFilters, type SearchFilters } from "../../utils/SearchFilters";
+import { areLocalSearchResultsUnfiltered } from "../../indexing/SearchCoverage";
 import { WidgetType } from "../../widgets/WidgetType";
 import WidgetUtils from "../../utils/WidgetUtils";
 import { shouldEncryptRoomWithSingle3rdPartyInvite } from "../../utils/room/shouldEncryptRoomWithSingle3rdPartyInvite";
@@ -234,6 +236,10 @@ export interface IRoomState {
      * The state of an ongoing search if there is one.
      */
     search?: SearchInfo;
+    /**
+     * 当前搜索筛选条件（关闭搜索后重置为默认值）。
+     */
+    searchFilters?: SearchFilters;
     callState?: CallState;
     canPeek: boolean;
     canSelfRedact: boolean;
@@ -523,8 +529,12 @@ export class RoomView extends React.Component<IRoomProps, IRoomState> {
             isRoomEncrypted: null,
             roomSummary: undefined,
             promptAskToJoin: false,
+            searchFilters: createDefaultSearchFilters(),
         };
     }
+
+    /** 自增搜索 id，用于强制重建 RoomSearchView 并丢弃过期结果。 */
+    private searchIdCounter = 0;
 
     private onIsResizing = (resizing: boolean): void => {
         this.setState({ resizing });
@@ -780,9 +790,7 @@ export class RoomView extends React.Component<IRoomProps, IRoomState> {
             this.state.timelineRenderingType === TimelineRenderingType.Search &&
             this.state.initialEventId !== newState.initialEventId
         ) {
-            newState.timelineRenderingType = TimelineRenderingType.Room;
-            this.state.search?.abortController?.abort();
-            newState.search = undefined;
+            Object.assign(newState, this.getSearchClosedState());
         }
 
         if (
@@ -1321,7 +1329,7 @@ export class RoomView extends React.Component<IRoomProps, IRoomState> {
                         // If a search is active (implying that the "edit" button has been pressed on one of the
                         // events in the search result), we need to close that search, because RoomSearchView
                         // doesn't handle editing and won't render the composer.
-                        search: undefined,
+                        ...this.getSearchClosedState(),
                     },
                     () => {
                         if (payload.event) {
@@ -1394,7 +1402,12 @@ export class RoomView extends React.Component<IRoomProps, IRoomState> {
                 break;
             case Action.FocusMessageSearch:
                 if ((payload as FocusMessageSearchPayload).initialText) {
-                    this.onSearch(payload.initialText);
+                    // 重新打开搜索时从干净的筛选状态开始（关闭搜索时已重置，这里再显式兜底）
+                    this.onSearch(
+                        payload.initialText,
+                        SearchScope.Room,
+                        this.state.search?.filters ?? createDefaultSearchFilters(),
+                    );
                 }
                 break;
         }
@@ -1830,21 +1843,48 @@ export class RoomView extends React.Component<IRoomProps, IRoomState> {
             });
     }
 
-    private onSearch = (term: string, scope = SearchScope.Room): void => {
+    /** 构造关闭搜索后的状态：中止在途请求、取消待执行的搜索防抖，并重置筛选条件。 */
+    private getSearchClosedState(): Pick<IRoomState, "timelineRenderingType" | "search" | "searchFilters"> {
+        this.onSearchChange.cancel();
+        this.state.search?.abortController?.abort();
+        return {
+            timelineRenderingType: TimelineRenderingType.Room,
+            search: undefined,
+            searchFilters: createDefaultSearchFilters(),
+        };
+    }
+
+    private onSearch = (
+        term: string,
+        scope = SearchScope.Room,
+        filters: SearchFilters = this.state.searchFilters ?? createDefaultSearchFilters(),
+    ): void => {
+        if (!canSubmitSearchFilters(filters)) {
+            // 无效筛选（倒置日期范围或非法发送者）不发起请求
+            return;
+        }
+        // 新搜索开始时中止上一个仍在途的请求，避免旧响应回写状态
+        this.onSearchChange.cancel();
+        this.state.search?.abortController?.abort();
         const roomId = scope === SearchScope.Room ? this.getRoomId() : undefined;
         debuglog("sending search request");
         const abortController = new AbortController();
-        const promise = eventSearch(this.context.client!, term, roomId, abortController.signal);
+        const promise = eventSearch(this.context.client!, term, roomId, abortController.signal, filters);
 
         this.setState({
             timelineRenderingType: TimelineRenderingType.Search,
+            // 同步保存筛选条件，后续修改搜索词/范围时继续沿用
+            searchFilters: filters,
             search: {
                 // make sure that we don't end up showing results from
                 // an aborted search by keeping a unique id.
-                searchId: new Date().getTime(),
+                // 每次筛选变化都会生成新的 searchId，从而重置分页（不携带旧 next_batch）；
+                // 使用自增计数器而非时间戳，避免同一毫秒内的连续搜索拿到相同 id。
+                searchId: ++this.searchIdCounter,
                 roomId,
                 term,
                 scope,
+                filters,
                 promise,
                 abortController,
             },
@@ -1852,16 +1892,49 @@ export class RoomView extends React.Component<IRoomProps, IRoomState> {
     };
 
     private onSearchScopeChange = (scope: SearchScope): void => {
-        this.onSearch(this.state.search?.term ?? "", scope);
+        this.onSearch(
+            this.state.search?.term ?? "",
+            scope,
+            this.state.search?.filters ?? this.state.searchFilters ?? createDefaultSearchFilters(),
+        );
     };
 
-    private onSearchUpdate = (inProgress: boolean, searchResults: ISearchResults | null, error: Error | null): void => {
+    private onSearchFiltersChange = (filters: SearchFilters): void => {
+        this.setState({ searchFilters: filters });
+        // 任一有效筛选变化都必须重置分页并重新搜索（仅在搜索已激活时）；
+        // 无效筛选（例如倒置日期范围）只更新 UI 状态以便展示行内错误，不提交请求。
+        if (this.state.search && canSubmitSearchFilters(filters)) {
+            this.onSearch(this.state.search.term, this.state.search.scope, filters);
+        }
+    };
+
+    private onSearchUpdate = (
+        searchId: number,
+        inProgress: boolean,
+        searchResults: ISearchResults | null,
+        error: Error | null,
+    ): void => {
+        const current = this.state.search;
+        // 丢弃来自旧搜索（已中止/已替换）的更新
+        if (!current || current.searchId !== searchId) return;
+        const filters = current.filters ?? createDefaultSearchFilters();
+        const localResultsUnfiltered =
+            searchResults !== null
+                ? areLocalSearchResultsUnfiltered({
+                      filters,
+                      scope: current.scope,
+                      isRoomEncrypted: this.state.isRoomEncrypted,
+                      results: searchResults,
+                  })
+                : (current.localResultsUnfiltered ?? false);
         this.setState({
             search: {
-                ...this.state.search!,
-                count: searchResults?.count,
+                ...current,
+                // 分页请求失败时保留上一次的计数，避免计数消失或被误当成新的总数
+                count: searchResults !== null ? searchResults.count : current.count,
                 error: error ?? undefined,
                 inProgress,
+                localResultsUnfiltered,
             },
         });
     };
@@ -1996,6 +2069,7 @@ export class RoomView extends React.Component<IRoomProps, IRoomState> {
                 {
                     timelineRenderingType: TimelineRenderingType.Room,
                     search: undefined,
+                    searchFilters: createDefaultSearchFilters(),
                 },
                 resolve,
             );
@@ -2472,6 +2546,8 @@ export class RoomView extends React.Component<IRoomProps, IRoomState> {
                         searchInfo={this.state.search}
                         onCancelClick={this.onCancelSearchClick}
                         onSearchScopeChange={this.onSearchScopeChange}
+                        filters={this.state.searchFilters ?? createDefaultSearchFilters()}
+                        onFiltersChange={this.onSearchFiltersChange}
                         isRoomEncrypted={isRoomEncrypted}
                     />
                 );
@@ -2573,16 +2649,21 @@ export class RoomView extends React.Component<IRoomProps, IRoomState> {
         let hideMessagePanel = false;
 
         if (this.state.search) {
+            const search = this.state.search;
             searchResultsPanel = (
                 <RoomSearchView
-                    key={this.state.search.searchId}
+                    key={search.searchId}
                     ref={this.searchResultsPanel}
-                    term={this.state.search.term}
-                    scope={this.state.search.scope}
-                    promise={this.state.search.promise}
-                    inProgress={!!this.state.search.inProgress}
+                    term={search.term}
+                    scope={search.scope}
+                    promise={search.promise}
+                    inProgress={!!search.inProgress}
                     className={this.messagePanelClassNames}
-                    onUpdate={this.onSearchUpdate}
+                    isRoomEncrypted={isRoomEncrypted}
+                    filters={search.filters}
+                    onUpdate={(inProgress, results, error) =>
+                        this.onSearchUpdate(search.searchId, inProgress, results, error)
+                    }
                 />
             );
             hideMessagePanel = true;

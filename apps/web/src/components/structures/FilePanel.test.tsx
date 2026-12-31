@@ -21,12 +21,16 @@ import {
     RoomEvent,
     THREAD_RELATION_TYPE,
 } from "matrix-js-sdk/src/matrix";
-import { screen, render, waitFor } from "test-utils-rtl";
+import { screen, render, waitFor, fireEvent } from "test-utils-rtl";
 import { clientAndSDKContextRenderOptions, mkEvent, stubClient } from "test-utils";
 
 import FilePanel from "./FilePanel";
 import { MatrixClientPeg } from "../../MatrixClientPeg";
+import EventIndexPeg from "../../indexing/EventIndexPeg";
+import type EventIndex from "../../indexing/EventIndex";
 import { SDKContextClass } from "../../contexts/SDKContextClass.ts";
+import dis from "../../dispatcher/dispatcher";
+import { Action } from "../../dispatcher/actions";
 
 vi.mock("matrix-js-sdk/src/matrix", async () => ({
     ...(await vi.importActual("matrix-js-sdk/src/matrix")),
@@ -179,6 +183,238 @@ describe("FilePanel", () => {
             filePanel!.addEncryptedLiveEvent(threadFile);
 
             expect(timelineSet.getLiveTimeline().getEvents()).toContain(threadFile);
+        });
+    });
+
+    it("does not claim an encrypted room has no files when the room is not indexed yet", async () => {
+        const cli = MatrixClientPeg.safeGet();
+        vi.mocked(cli.isRoomEncrypted).mockReturnValue(true);
+        const fakeIndex = {
+            crawlingRooms: () => ({ crawlingRooms: new Set<string>(), totalRooms: new Set<string>() }),
+            isRoomIndexed: vi.fn().mockResolvedValue(false),
+            populateFileTimeline: vi.fn().mockResolvedValue(undefined),
+            on: vi.fn(),
+            removeListener: vi.fn(),
+        };
+        const eventIndexSpy = vi.spyOn(EventIndexPeg, "get").mockReturnValue(fakeIndex as unknown as EventIndex);
+
+        const room = new Room("!room:server", cli, cli.getSafeUserId(), {
+            pendingEventOrdering: PendingEventOrdering.Detached,
+        });
+        const timelineSet = new EventTimelineSet(room);
+        room.getOrCreateFilteredTimelineSet = vi.fn().mockReturnValue(timelineSet);
+        vi.mocked(cli.getRoom).mockReturnValue(room);
+
+        try {
+            render(
+                <FilePanel roomId={room.roomId} onClose={vi.fn()} />,
+                clientAndSDKContextRenderOptions(cli, SDKContextClass.instance),
+            );
+            await screen.findByText("No files can be shown yet");
+            expect(screen.queryByText("No files in this room")).not.toBeInTheDocument();
+            expect(fakeIndex.isRoomIndexed).toHaveBeenCalledWith(room.roomId);
+        } finally {
+            eventIndexSpy.mockRestore();
+            vi.mocked(cli.isRoomEncrypted).mockReturnValue(false);
+        }
+    });
+
+    it("does not claim an encrypted room has no files when local encrypted indexing is unavailable", async () => {
+        const cli = MatrixClientPeg.safeGet();
+        vi.mocked(cli.isRoomEncrypted).mockReturnValue(true);
+        const eventIndexSpy = vi.spyOn(EventIndexPeg, "get").mockReturnValue(null);
+
+        const room = new Room("!room:server", cli, cli.getSafeUserId(), {
+            pendingEventOrdering: PendingEventOrdering.Detached,
+        });
+        const timelineSet = new EventTimelineSet(room);
+        room.getOrCreateFilteredTimelineSet = vi.fn().mockReturnValue(timelineSet);
+        vi.mocked(cli.getRoom).mockReturnValue(room);
+
+        try {
+            render(
+                <FilePanel roomId={room.roomId} onClose={vi.fn()} />,
+                clientAndSDKContextRenderOptions(cli, SDKContextClass.instance),
+            );
+            await screen.findByText("No files can be shown yet");
+            expect(screen.queryByText("No files in this room")).not.toBeInTheDocument();
+        } finally {
+            eventIndexSpy.mockRestore();
+            vi.mocked(cli.isRoomEncrypted).mockReturnValue(false);
+        }
+    });
+
+    describe("local filtering", () => {
+        let cli: MatrixClient;
+        let room: Room;
+        let timelineSet: EventTimelineSet;
+
+        const makeFileEvent = (
+            body: string,
+            {
+                msgtype = "m.file",
+                sender = "@alice:server",
+                ts = new Date(2024, 4, 10, 12, 0, 0).getTime(),
+            }: { msgtype?: string; sender?: string; ts?: number } = {},
+        ): MatrixEvent =>
+            mkEvent({
+                event: true,
+                type: "m.room.message",
+                user: sender,
+                room: room.roomId,
+                ts,
+                content: {
+                    msgtype,
+                    body,
+                    url: `mxc://server/${encodeURIComponent(body)}`,
+                },
+            });
+
+        const addPendingFile = (
+            body: string,
+            options?: { msgtype?: string; sender?: string; ts?: number },
+        ): MatrixEvent => {
+            const event = makeFileEvent(body, options);
+            event.setStatus(EventStatus.SENDING);
+            room.addPendingEvent(event, `txn-${body}`);
+            return event;
+        };
+
+        const renderPanel = () =>
+            render(
+                <FilePanel roomId={room.roomId} onClose={vi.fn()} />,
+                clientAndSDKContextRenderOptions(cli, SDKContextClass.instance),
+            );
+
+        beforeEach(() => {
+            cli = MatrixClientPeg.safeGet();
+            room = new Room("!room:server", cli, cli.getSafeUserId(), {
+                pendingEventOrdering: PendingEventOrdering.Detached,
+            });
+            timelineSet = new EventTimelineSet(room);
+            room.getOrCreateFilteredTimelineSet = vi.fn().mockReturnValue(timelineSet);
+            vi.mocked(cli.getRoom).mockReturnValue(room);
+        });
+
+        it("filters loaded files by file name case-insensitively and shows result counts", async () => {
+            addPendingFile("Report.PDF");
+            addPendingFile("holiday.png", { msgtype: "m.image", sender: "@bob:server" });
+            const { container } = renderPanel();
+
+            await screen.findByText("Report.PDF");
+            expect(screen.getByText("2 loaded files")).toBeInTheDocument();
+
+            const search = screen.getByPlaceholderText("Search file names");
+            fireEvent.change(search, { target: { value: "  report " } });
+
+            await waitFor(() => expect(screen.getByText("Showing 1 of 2 loaded files")).toBeInTheDocument());
+            expect(screen.getByText("Report.PDF")).toBeInTheDocument();
+
+            const clearSearch = container.querySelector(".mx_SearchBox_closeButton");
+            expect(clearSearch).not.toBeNull();
+            fireEvent.click(clearSearch!);
+
+            expect(await screen.findByText("2 loaded files")).toBeInTheDocument();
+            expect(screen.getByText("Report.PDF")).toBeInTheDocument();
+        });
+
+        it("filters by file type category", async () => {
+            addPendingFile("Report.PDF");
+            addPendingFile("holiday.png", { msgtype: "m.image" });
+            addPendingFile("clip.mp4", { msgtype: "m.video" });
+            renderPanel();
+
+            await screen.findByText("Report.PDF");
+            fireEvent.click(screen.getByText("Images"));
+
+            await waitFor(() => expect(screen.getByText("Showing 1 of 3 loaded files")).toBeInTheDocument());
+            expect(screen.queryByText("Report.PDF")).not.toBeInTheDocument();
+        });
+
+        it("filters by sender", async () => {
+            addPendingFile("alice.pdf", { sender: "@alice:server" });
+            addPendingFile("bob.pdf", { sender: "@bob:server" });
+            renderPanel();
+
+            await screen.findByText("alice.pdf");
+            fireEvent.click(screen.getByRole("button", { name: "Sender" }));
+            fireEvent.click(screen.getByRole("option", { name: /@bob:server/ }));
+
+            await waitFor(() => expect(screen.queryByText("alice.pdf")).not.toBeInTheDocument());
+            expect(screen.getByText("bob.pdf")).toBeInTheDocument();
+            expect(screen.getByText("Showing 1 of 2 loaded files")).toBeInTheDocument();
+        });
+
+        it("uses stable sender userIds as filter option ids", async () => {
+            addPendingFile("alice.pdf", { sender: "@alice:server" });
+            addPendingFile("bob.pdf", { sender: "@bob:server" });
+            renderPanel();
+
+            await screen.findByText("alice.pdf");
+            fireEvent.click(screen.getByRole("button", { name: "Sender" }));
+            const bobOption = screen.getByTestId("filter-option-@bob:server");
+            expect(bobOption).toBeInTheDocument();
+            fireEvent.click(bobOption);
+
+            await waitFor(() => expect(screen.queryByText("alice.pdf")).not.toBeInTheDocument());
+            expect(screen.getByText("bob.pdf")).toBeInTheDocument();
+            expect(screen.getByText("Showing 1 of 2 loaded files")).toBeInTheDocument();
+        });
+
+        it("filters by local date range", async () => {
+            addPendingFile("old.pdf", { ts: new Date(2024, 4, 1, 12, 0, 0).getTime() });
+            addPendingFile("recent.pdf", { ts: new Date(2024, 4, 10, 12, 0, 0).getTime() });
+            renderPanel();
+
+            await screen.findByText("old.pdf");
+            fireEvent.change(screen.getByLabelText("From"), { target: { value: "2024-05-05" } });
+
+            await waitFor(() => expect(screen.queryByText("old.pdf")).not.toBeInTheDocument());
+            expect(screen.getByText("recent.pdf")).toBeInTheDocument();
+            expect(screen.getByText("Showing 1 of 2 loaded files")).toBeInTheDocument();
+
+            fireEvent.change(screen.getByLabelText("To"), { target: { value: "2024-05-05" } });
+            await screen.findByText("No matching files");
+            expect(screen.queryByText("recent.pdf")).not.toBeInTheDocument();
+        });
+
+        it("combines filters and shows an honest empty state that can be cleared", async () => {
+            addPendingFile("Report.PDF", { sender: "@alice:server" });
+            addPendingFile("holiday.png", { msgtype: "m.image", sender: "@bob:server" });
+            renderPanel();
+
+            await screen.findByText("Report.PDF");
+            fireEvent.change(screen.getByPlaceholderText("Search file names"), { target: { value: "holiday" } });
+            fireEvent.click(screen.getByTestId("filter-tab-file-panel-category-file"));
+
+            await screen.findByText("No matching files");
+            expect(screen.getByText("Try changing or clearing your filters.")).toBeInTheDocument();
+
+            const clearButtons = screen.getAllByText("Clear filters");
+            fireEvent.click(clearButtons[0]);
+            await screen.findByText("Report.PDF");
+            expect(screen.getByText("2 loaded files")).toBeInTheDocument();
+            expect(screen.getByPlaceholderText("Search file names")).toHaveValue("");
+        });
+
+        it("jumps to the original message when the file entry permalink is clicked", async () => {
+            const event = addPendingFile("Report.PDF");
+            const dispatchSpy = vi.spyOn(dis, "dispatch").mockImplementation(() => {});
+            const { container } = renderPanel();
+
+            await screen.findByText("Report.PDF");
+            const permalink = container.querySelector('[data-testid="event-tile-slot-sender"]')?.closest("a");
+            expect(permalink).not.toBeNull();
+
+            fireEvent.click(permalink!);
+            expect(dispatchSpy).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    action: Action.ViewRoom,
+                    event_id: event.getId(),
+                    highlighted: true,
+                    room_id: room.roomId,
+                }),
+            );
         });
     });
 

@@ -13,7 +13,6 @@ import {
     type ISearchResult,
     type ISearchResults,
     SearchOrderBy,
-    type IRoomEventFilter,
     EventType,
     type MatrixClient,
     type SearchResult,
@@ -22,6 +21,12 @@ import {
 import { type ISearchArgs } from "./indexing/BaseEventIndexManager";
 import EventIndexPeg from "./indexing/EventIndexPeg";
 import { isNotUndefined } from "./Typeguards";
+import {
+    buildSearchRoomEventFilter,
+    DEFAULT_SEARCH_FILTERS,
+    type SearchFilters,
+    type SearchRoomEventFilter,
+} from "./utils/SearchFilters";
 
 const SEARCH_LIMIT = 10;
 
@@ -30,12 +35,14 @@ async function serverSideSearch(
     term: string,
     roomId?: string,
     abortSignal?: AbortSignal,
+    filters: SearchFilters = DEFAULT_SEARCH_FILTERS,
 ): Promise<{ response: ISearchResponse; query: ISearchRequestBody }> {
-    const filter: IRoomEventFilter = {
+    // 服务端搜索支持发送者/消息类型/时间范围筛选；筛选条件会存入 query，
+    // 后续 next_batch 分页复用同一 query，从而保留当前筛选条件。
+    const filter: SearchRoomEventFilter = buildSearchRoomEventFilter(filters, {
+        roomId,
         limit: SEARCH_LIMIT,
-    };
-
-    if (roomId !== undefined) filter.rooms = [roomId];
+    });
 
     const body: ISearchRequestBody = {
         search_categories: {
@@ -62,8 +69,9 @@ async function serverSideSearchProcess(
     term: string,
     roomId?: string,
     abortSignal?: AbortSignal,
+    filters: SearchFilters = DEFAULT_SEARCH_FILTERS,
 ): Promise<ISearchResults> {
-    const result = await serverSideSearch(client, term, roomId, abortSignal);
+    const result = await serverSideSearch(client, term, roomId, abortSignal, filters);
 
     // The js-sdk method backPaginateRoomEventsSearch() uses _query internally
     // so we're reusing the concept here since we want to delegate the
@@ -92,10 +100,13 @@ async function combinedSearch(
     client: MatrixClient,
     searchTerm: string,
     abortSignal?: AbortSignal,
+    filters: SearchFilters = DEFAULT_SEARCH_FILTERS,
 ): Promise<ISearchResults> {
     // Create two promises, one for the local search, one for the
     // server-side search.
-    const serverSidePromise = serverSideSearch(client, searchTerm, undefined, abortSignal);
+    // 注意：本机 Seshat 索引不支持 sender/msgtypes/origin_server_ts 筛选，
+    // 因此筛选条件只作用于服务端搜索，本地加密结果保持原有行为（已知限制）。
+    const serverSidePromise = serverSideSearch(client, searchTerm, undefined, abortSignal, filters);
     const localPromise = localSearch(searchTerm);
 
     // Wait for both promises to resolve.
@@ -587,7 +598,7 @@ async function combinedPagination(
     // local indexes turn or the local index has exhausted its results.
     if (searchResult.serverSideNextBatch && (oldestEventFrom === "local" || !searchArgs?.next_batch)) {
         const body = { body: searchResult._query!, next_batch: searchResult.serverSideNextBatch };
-        serverSideResult = await client.search(body);
+        serverSideResult = await client.search(body, searchResult.abortSignal);
     }
 
     const serverEvents: IResultRoomEvents | undefined = serverSideResult?.search_categories.room_events;
@@ -621,23 +632,24 @@ async function eventIndexSearch(
     term: string,
     roomId?: string,
     abortSignal?: AbortSignal,
+    filters: SearchFilters = DEFAULT_SEARCH_FILTERS,
 ): Promise<ISearchResults> {
     let searchPromise: Promise<ISearchResults>;
 
     if (roomId !== undefined) {
         if (await client.getCrypto()?.isEncryptionEnabledInRoom(roomId)) {
             // The search is for a single encrypted room, use our local
-            // search method.
+            // search method. 本机索引不支持服务端筛选字段，筛选条件在此路径下不生效。
             searchPromise = localSearchProcess(client, term, roomId);
         } else {
             // The search is for a single non-encrypted room, use the
             // server-side search.
-            searchPromise = serverSideSearchProcess(client, term, roomId, abortSignal);
+            searchPromise = serverSideSearchProcess(client, term, roomId, abortSignal, filters);
         }
     } else {
         // Search across all rooms, combine a server side search and a
         // local search.
-        searchPromise = combinedSearch(client, term, abortSignal);
+        searchPromise = combinedSearch(client, term, abortSignal, filters);
     }
 
     return searchPromise;
@@ -684,13 +696,14 @@ export default function eventSearch(
     term: string,
     roomId?: string,
     abortSignal?: AbortSignal,
+    filters: SearchFilters = DEFAULT_SEARCH_FILTERS,
 ): Promise<ISearchResults> {
     const eventIndex = EventIndexPeg.get();
 
     if (eventIndex === null) {
-        return serverSideSearchProcess(client, term, roomId, abortSignal);
+        return serverSideSearchProcess(client, term, roomId, abortSignal, filters);
     } else {
-        return eventIndexSearch(client, term, roomId, abortSignal);
+        return eventIndexSearch(client, term, roomId, abortSignal, filters);
     }
 }
 
@@ -723,6 +736,10 @@ export interface SearchInfo {
      */
     scope: SearchScope;
     /**
+     * 当前搜索使用的筛选条件。
+     */
+    filters?: SearchFilters;
+    /**
      * The promise for the search results.
      */
     promise: Promise<ISearchResults>;
@@ -738,6 +755,10 @@ export interface SearchInfo {
      * The total count of matching results as returned by the backend.
      */
     count?: number;
+    /**
+     * 当前筛选条件是否无法作用于本地加密索引结果（此时 count 不是筛选后的总数）。
+     */
+    localResultsUnfiltered?: boolean;
     /**
      * Describe the error if any occured.
      */

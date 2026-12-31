@@ -10,13 +10,20 @@ Please see LICENSE files in the repository root for full details.
     /* use `min-height` rather than height, to allow room for the text to wrap if the window is narrow */
     min-height: 84px;
     display: flex;
-    align-items: center;
+    flex-direction: column;
+    justify-content: center;
     border-color: var(--cpd-color-bg-canvas-default);
     border-style: solid;
     border-width: 1px 0;
     padding: var(--cpd-space-3x);
     box-sizing: border-box;
     gap: var(--cpd-space-2x);
+
+    .mx_RoomSearchAuxPanel_row {
+        display: flex;
+        align-items: center;
+        gap: var(--cpd-space-2x);
+    }
 
     .mx_RoomSearchAuxPanel_summary {
         flex-grow: 1;
@@ -60,5 +67,26 @@ Please see LICENSE files in the repository root for full details.
         gap: var(--cpd-space-6x);
         align-items: center;
         flex-shrink: 0;
+    }
+
+    .mx_RoomSearchAuxPanel_activeFilters {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: var(--cpd-space-2x);
+        font-size: $font-13px;
+        line-height: $font-20px;
+        color: var(--cpd-color-text-secondary);
+    }
+
+    .mx_RoomSearchAuxPanel_activeFiltersLabel {
+        font-weight: 600;
+    }
+
+    .mx_RoomSearchAuxPanel_filterChip {
+        padding: 0 var(--cpd-space-2x);
+        border-radius: var(--cpd-space-2x);
+        background-color: var(--cpd-color-bg-subtle-secondary);
+        color: var(--cpd-color-text-primary);
     }
 }

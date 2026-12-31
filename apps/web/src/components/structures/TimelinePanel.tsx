@@ -142,6 +142,22 @@ interface IProps {
     // callback which is called when we wish to paginate the timeline window.
     onPaginationRequest?(timelineWindow: TimelineWindow, direction: string, size: number): Promise<boolean>;
 
+    /**
+     * 可选的本地事件过滤函数：只过滤渲染列表，不改变底层 timeline window / 分页状态。
+     */
+    eventFilter?: (event: MatrixEvent) => boolean;
+
+    /**
+     * 筛选激活时暂停 ScrollPanel 的自动向上补页，避免过滤结果为空/很短时
+     * 触发连续分页并解密整个房间历史。显式调用 onFillRequest 也会被暂停。
+     */
+    pauseBackPagination?: boolean;
+
+    /**
+     * 已加载事件或加载/分页状态变化时回调，供宿主展示结果计数与覆盖范围提示。
+     */
+    onEventsChange?(info: TimelinePanelEventsInfo): void;
+
     hideThreadedMessages?: boolean;
     disableGrouping?: boolean;
 
@@ -214,6 +230,15 @@ interface IState {
 interface IEventIndexOpts {
     ignoreOwn?: boolean;
     allowPartial?: boolean;
+}
+
+/** TimelinePanel 同步给宿主的事件与加载状态。 */
+export interface TimelinePanelEventsInfo {
+    /** 过滤前的已加载事件列表（包含仍在发送的本地回显）。 */
+    loadedEvents: MatrixEvent[];
+    canBackPaginate: boolean;
+    backPaginating: boolean;
+    timelineLoading: boolean;
 }
 
 /*
@@ -325,9 +350,10 @@ class TimelinePanel extends React.Component<IProps, IState> {
             void this.updateReadMarkerOnUserActivity();
         }
         this.initTimeline(this.props);
+        this.notifyEventsChange();
     }
 
-    public componentDidUpdate(prevProps: Readonly<IProps>): void {
+    public componentDidUpdate(prevProps: Readonly<IProps>, prevState: Readonly<IState>): void {
         if (prevProps.timelineSet !== this.props.timelineSet) {
             // throw new Error("changing timelineSet on a TimelinePanel is not supported");
 
@@ -360,6 +386,27 @@ class TimelinePanel extends React.Component<IProps, IState> {
             );
             this.initTimeline(this.props);
         }
+        this.notifyEventsChange(prevState);
+    }
+
+    private notifyEventsChange(prevState?: Readonly<IState>): void {
+        const onEventsChange = this.props.onEventsChange;
+        if (!onEventsChange) return;
+        if (
+            prevState &&
+            prevState.events === this.state.events &&
+            prevState.canBackPaginate === this.state.canBackPaginate &&
+            prevState.backPaginating === this.state.backPaginating &&
+            prevState.timelineLoading === this.state.timelineLoading
+        ) {
+            return;
+        }
+        onEventsChange({
+            loadedEvents: this.state.events,
+            canBackPaginate: this.state.canBackPaginate,
+            backPaginating: this.state.backPaginating,
+            timelineLoading: this.state.timelineLoading,
+        });
     }
 
     public componentWillUnmount(): void {
@@ -555,6 +602,10 @@ class TimelinePanel extends React.Component<IProps, IState> {
 
     // set off a pagination request.
     private onMessageListFillRequest = (backwards: boolean): Promise<boolean> => {
+        if (backwards && this.props.pauseBackPagination) {
+            debuglog("back-pagination paused while local event filter is active");
+            return Promise.resolve(false);
+        }
         if (!this.shouldPaginate()) return Promise.resolve(false);
 
         const dir = backwards ? EventTimeline.BACKWARDS : EventTimeline.FORWARDS;
@@ -793,6 +844,8 @@ class TimelinePanel extends React.Component<IProps, IState> {
         // we could skip an update if the event isn't in our timeline,
         // but that's probably an early optimisation.
         this.forceUpdate();
+        // 撤回/取消撤回会改变渲染内容与文件筛选结果，通知宿主刷新计数与提示
+        if (this.props.eventFilter) this.notifyEventsChange();
     };
 
     private onThreadUpdate = (thread: Thread): void => {
@@ -861,6 +914,8 @@ class TimelinePanel extends React.Component<IProps, IState> {
         // we could skip an update if the event isn't in our timeline,
         // but that's probably an early optimisation.
         this.forceUpdate();
+        // 编辑会改变事件明文（例如文件名/类型），通知宿主刷新筛选结果与计数
+        if (this.props.eventFilter) this.notifyEventsChange();
     };
 
     private onRoomReceipt = (ev: MatrixEvent, room: Room): void => {
@@ -916,6 +971,8 @@ class TimelinePanel extends React.Component<IProps, IState> {
         // happens to save us re-rendering the whole timeline.
         this.buildLegacyCallEventGroupers(this.state.events);
         this.forceUpdate();
+        // 解密后文件名才可见；通知宿主重新计算结果计数与可搜索状态提示。
+        if (this.props.eventFilter) this.notifyEventsChange();
     };
 
     private onSync = (clientSyncState: SyncState, prevState: SyncState | null, data?: object): void => {
@@ -1849,7 +1906,14 @@ class TimelinePanel extends React.Component<IProps, IState> {
             );
         }
 
-        if (this.state.events.length == 0 && !this.state.canBackPaginate && this.props.empty) {
+        const events = this.props.eventFilter ? this.state.events.filter(this.props.eventFilter) : this.state.events;
+
+        // 筛选激活且分页被暂停时，即使仍有更早历史也必须显示筛选后的空结果状态
+        if (
+            events.length == 0 &&
+            this.props.empty &&
+            (!this.state.canBackPaginate || this.props.pauseBackPagination === true)
+        ) {
             return (
                 <div className={this.props.className + " mx_RoomView_messageListWrapper"}>
                     <div className="mx_RoomView_empty">{this.props.empty}</div>
@@ -1870,7 +1934,6 @@ class TimelinePanel extends React.Component<IProps, IState> {
         // If the state is PREPARED or CATCHUP, we're still waiting for the js-sdk to sync with
         // the HS and fetch the latest events, so we are effectively forward paginating.
         const forwardPaginating = this.state.forwardPaginating || this.syncImpliesForwardPaginating;
-        const events = this.state.events;
         return (
             <MessagePanel
                 ref={this.messagePanel}

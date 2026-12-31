@@ -154,6 +154,61 @@ describe("EventIndexPeg", () => {
             expect(mockIndex.setForceAddInitialCheckpoints).toHaveBeenCalledWith(true);
         });
 
+        it("marks the support check as completed once init() has checked the manager", async () => {
+            const mockIndexingManager = {
+                supportsEventIndexing: vi.fn().mockResolvedValue(false),
+            } as any as Mocked<BaseEventIndexManager>;
+            mockPlatformPeg({ getEventIndexingManager: () => mockIndexingManager });
+
+            const peg = new EventIndexPeg();
+            expect(peg.supportCheckCompleted()).toBe(false);
+            await peg.init();
+
+            expect(peg.supportCheckCompleted()).toBe(true);
+            expect(peg.supportIsInstalled()).toBe(false);
+        });
+
+        it("clears a stale error after a successful initialisation", async () => {
+            const mockIndex = {
+                setForceAddInitialCheckpoints: vi.fn(),
+                init: vi.fn().mockResolvedValue(undefined),
+            };
+            (EventIndex as unknown as Mock).mockImplementation(function () {
+                return mockIndex;
+            });
+            const mockIndexingManager = {
+                initEventIndex: vi.fn().mockResolvedValue(undefined),
+                getUserVersion: vi.fn().mockResolvedValue(1),
+                isEventIndexEmpty: vi.fn().mockResolvedValue(false),
+            } as any as Mocked<BaseEventIndexManager>;
+            mockPlatformPeg({ getEventIndexingManager: () => mockIndexingManager });
+            vi.spyOn(MatrixClientPeg, "get").mockReturnValue({
+                getUserId: () => "@user:example.org",
+                getDeviceId: () => "DEVICE123",
+                on: vi.fn(),
+                removeListener: vi.fn(),
+            } as any);
+            vi.spyOn(SettingsStore, "getValueAt").mockImplementation((_level, settingName): any => {
+                if (settingName === "tokenizerMode") return "ngram";
+                return 3000;
+            });
+
+            const peg = new EventIndexPeg();
+            peg.error = new Error("stale");
+            await peg.initEventIndex();
+
+            expect(peg.error).toBeUndefined();
+        });
+
+        it("clears a stale error on unset even when no index instance exists", async () => {
+            const peg = new EventIndexPeg();
+            peg.error = new Error("stale");
+
+            await peg.unset();
+
+            expect(peg.error).toBeUndefined();
+        });
+
         it("reinitializes index when userVersion is 0 and index is not empty", async () => {
             const mockIndex = {
                 setForceAddInitialCheckpoints: vi.fn(),

@@ -217,7 +217,13 @@ export default class RightPanel extends React.Component<Props, IState> {
                 break;
             case RightPanelPhases.FilePanel:
                 if (!!roomId) {
-                    card = <FilePanel roomId={roomId} onClose={this.onClose} />;
+                    card = (
+                        <FilePanel
+                            roomId={roomId}
+                            onClose={this.onClose}
+                            permalinkCreator={this.props.permalinkCreator}
+                        />
+                    );
                 }
                 break;
 

@@ -32,6 +32,7 @@ export class EventIndexPeg {
     public error: unknown;
 
     private _supportIsInstalled = false;
+    private _supportCheckCompleted = false;
 
     /**
      * Initialize the EventIndexPeg and if event indexing is enabled initialize
@@ -47,7 +48,9 @@ export class EventIndexPeg {
             return false;
         }
 
+        this._supportCheckCompleted = false;
         this._supportIsInstalled = await indexManager.supportsEventIndexing();
+        this._supportCheckCompleted = true;
 
         if (!this.supportIsInstalled()) {
             logger.log("EventIndex: Event indexing isn't installed for the platform, not initializing.");
@@ -70,6 +73,8 @@ export class EventIndexPeg {
      * false otherwise.
      */
     public async initEventIndex(): Promise<boolean> {
+        // 重新初始化时先清理陈旧错误，失败时会在 catch 中重新记录
+        this.error = undefined;
         const index = new EventIndex();
         const indexManager = PlatformPeg.get()?.getEventIndexingManager();
         const client = MatrixClientPeg.get();
@@ -116,6 +121,7 @@ export class EventIndexPeg {
         }
 
         this.index = index;
+        this.error = undefined;
 
         return true;
     }
@@ -141,6 +147,13 @@ export class EventIndexPeg {
      */
     public supportIsInstalled(): boolean {
         return this._supportIsInstalled;
+    }
+
+    /**
+     * 是否已完成平台支持检查（init() 的异步检查）。未完成前不应误判为未安装。
+     */
+    public supportCheckCompleted(): boolean {
+        return this._supportCheckCompleted;
     }
 
     /**
@@ -171,6 +184,7 @@ export class EventIndexPeg {
      * closed.
      */
     public async unset(): Promise<void> {
+        this.error = undefined;
         if (this.index === null) return;
         await this.index.close();
         this.index = null;

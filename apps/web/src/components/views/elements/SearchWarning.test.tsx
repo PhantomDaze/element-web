@@ -9,7 +9,7 @@ Please see LICENSE files in the repository root for full details.
 
 // @vitest-environment happy-dom
 
-import { describe, it, expect, afterEach, beforeEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { act, render } from "test-utils-rtl";
 import React from "react";
 import { type Room } from "matrix-js-sdk/src/matrix";
@@ -17,6 +17,7 @@ import { type Room } from "matrix-js-sdk/src/matrix";
 import SdkConfig from "../../../SdkConfig";
 import SearchWarning, { WarningKind } from "./SearchWarning";
 import EventIndexPeg from "../../../indexing/EventIndexPeg";
+import SettingsStore from "../../../settings/SettingsStore";
 import { type default as EventIndex } from "../../../indexing/EventIndex";
 import { SearchScope } from "../../../Searching";
 
@@ -75,6 +76,7 @@ describe("<SearchWarning />", () => {
     afterEach(() => {
         EventIndexPeg.index = null;
         EventIndexPeg.error = undefined;
+        vi.restoreAllMocks();
     });
 
     describe("with desktop builds available", () => {
@@ -393,6 +395,101 @@ describe("<SearchWarning />", () => {
             expect(container.textContent).toContain("to search encrypted messages");
             // It is the desktop/enable-search affordance, not the partial-index notice.
             expect(container.textContent).not.toContain("your search index is still being built");
+        });
+
+        it("warns an all-rooms search from a non-encrypted room that encrypted messages are not covered", () => {
+            const { container } = render(
+                <SearchWarning isRoomEncrypted={false} kind={WarningKind.Search} scope={SearchScope.All} />,
+            );
+
+            expect(container.textContent).toContain("Unencrypted messages are searched on the server");
+            expect(container.textContent).toContain("to also search encrypted messages");
+        });
+
+        it("does not warn a plaintext room-scoped search", () => {
+            const { container } = render(
+                <SearchWarning
+                    isRoomEncrypted={false}
+                    kind={WarningKind.Search}
+                    scope={SearchScope.Room}
+                    roomId={SEARCHED_ROOM}
+                />,
+            );
+
+            expect(container).toBeEmptyDOMElement();
+        });
+    });
+
+    describe("with local indexing unavailable for other reasons", () => {
+        beforeEach(() => {
+            EventIndexPeg.index = null;
+            EventIndexPeg.error = undefined;
+            vi.spyOn(EventIndexPeg, "platformHasSupport").mockReturnValue(true);
+            vi.spyOn(EventIndexPeg, "supportIsInstalled").mockReturnValue(true);
+            vi.spyOn(EventIndexPeg, "get").mockReturnValue(null);
+        });
+
+        it("explains when encrypted message search is disabled in settings", () => {
+            vi.spyOn(SettingsStore, "getValueAt").mockReturnValue(false);
+
+            const { container } = render(
+                <SearchWarning isRoomEncrypted={true} kind={WarningKind.Search} scope={SearchScope.Room} />,
+            );
+
+            expect(container.textContent).toContain("turned off in settings");
+            expect(container.textContent).toContain("Change this in settings");
+        });
+
+        it("explains the server fallback for an all-rooms search when encrypted message search is disabled", () => {
+            vi.spyOn(SettingsStore, "getValueAt").mockReturnValue(false);
+
+            const { container } = render(
+                <SearchWarning isRoomEncrypted={false} kind={WarningKind.Search} scope={SearchScope.All} />,
+            );
+
+            expect(container.textContent).toContain("Unencrypted messages are still searched on the server");
+        });
+
+        it("explains that local search is still starting when the index is not ready", () => {
+            vi.spyOn(SettingsStore, "getValueAt").mockReturnValue(true);
+
+            const { container } = render(
+                <SearchWarning isRoomEncrypted={true} kind={WarningKind.Search} scope={SearchScope.Room} />,
+            );
+
+            expect(container.textContent).toContain("still starting");
+        });
+
+        it("explains the server fallback when local index initialisation failed in an all-rooms search", () => {
+            EventIndexPeg.error = new Error("failed");
+
+            const { container } = render(
+                <SearchWarning isRoomEncrypted={false} kind={WarningKind.Search} scope={SearchScope.All} />,
+            );
+
+            expect(container.textContent).toContain("Local encrypted message search failed to initialise");
+            expect(container.textContent).toContain("Unencrypted messages are still searched on the server");
+            expect(container.textContent).toContain("your settings");
+        });
+
+        it("does not tell desktop users to use the desktop app when the local component is not installed", () => {
+            vi.spyOn(EventIndexPeg, "supportIsInstalled").mockReturnValue(false);
+            vi.spyOn(EventIndexPeg, "supportCheckCompleted").mockReturnValue(true);
+            SdkConfig.put({
+                brand: "Element",
+                desktop_builds: {
+                    available: true,
+                    logo: "https://logo",
+                    url: "https://url",
+                },
+            });
+
+            const { container } = render(
+                <SearchWarning isRoomEncrypted={true} kind={WarningKind.Search} scope={SearchScope.Room} />,
+            );
+
+            expect(container.textContent).toContain("required local search component isn't installed");
+            expect(container.textContent).not.toContain("Desktop app");
         });
     });
 });

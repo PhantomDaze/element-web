@@ -24,10 +24,13 @@ import FilesIcon from "@vector-im/compound-design-tokens/assets/web/icons/files"
 
 import { MatrixClientPeg } from "../../MatrixClientPeg";
 import EventIndexPeg from "../../indexing/EventIndexPeg";
+import type EventIndex from "../../indexing/EventIndex";
+import { isIndexIncompleteForSearch } from "../../indexing/SearchCoverage";
+import { SearchScope } from "../../Searching";
 import { _t } from "../../languageHandler";
 import SearchWarning, { WarningKind } from "../views/elements/SearchWarning";
 import BaseCard from "../views/right_panel/BaseCard";
-import TimelinePanel from "./TimelinePanel";
+import TimelinePanel, { type TimelinePanelEventsInfo } from "./TimelinePanel";
 import Spinner from "../views/elements/Spinner";
 import { Layout } from "../../settings/enums/Layout";
 import RoomContext, { TimelineRenderingType } from "../../contexts/RoomContext";
@@ -35,15 +38,44 @@ import Measured from "../views/elements/Measured";
 import EmptyState from "../views/right_panel/EmptyState";
 import { ScopedRoomContextProvider } from "../../contexts/ScopedRoomContext.tsx";
 import { EventPresentationContextProvider } from "../../utils/EventPresentationContextProvider";
+import SearchBox from "./SearchBox";
+import { FilterTabGroup } from "../views/elements/FilterTabGroup";
+import { FilterDropdown, type FilterDropdownOption } from "../views/elements/FilterDropdown";
+import AccessibleButton from "../views/elements/AccessibleButton";
+import { type RoomPermalinkCreator } from "../../utils/permalinks/Permalinks";
+import {
+    DEFAULT_FILE_PANEL_FILTERS,
+    countUnsearchableFileEvents,
+    filterFileEvents,
+    getFilePanelFilterStatus,
+    getFileSenderOptions,
+    hasActiveFileFilters,
+    matchesFileFilters,
+    type FilePanelCategory,
+    type FilePanelFilterState,
+} from "../../utils/FilePanelFilters";
+
+const ALL_SENDERS_OPTION_ID = "all";
 
 interface IProps {
     roomId: string;
     onClose: () => void;
+    permalinkCreator?: RoomPermalinkCreator;
 }
 
 interface IState {
     timelineSet: EventTimelineSet | null;
     narrow: boolean;
+    filters: FilePanelFilterState;
+    /** TimelinePanel 当前加载到的事件（过滤前），用于发送者选项、结果计数与状态提示。 */
+    loadedEvents: MatrixEvent[];
+    canBackPaginate: boolean;
+    backPaginating: boolean;
+    timelineLoading: boolean;
+    /** 本机加密索引是否仍缺少该房间的历史（或房间尚未入索引）。 */
+    indexIncomplete: boolean;
+    /** 清空全部筛选条件时递增，用于重置 SearchBox 的内部输入值。 */
+    searchBoxKey: number;
 }
 
 /*
@@ -59,10 +91,19 @@ class FilePanel extends React.Component<IProps, IState> {
     private unmounted = false;
     public noRoom = false;
     private card = createRef<HTMLDivElement>();
+    private subscribedIndex: EventIndex | null = null;
+    private indexCheckGeneration = 0;
 
     public state: IState = {
         timelineSet: null,
         narrow: false,
+        filters: { ...DEFAULT_FILE_PANEL_FILTERS },
+        loadedEvents: [],
+        canBackPaginate: false,
+        backPaginating: false,
+        timelineLoading: false,
+        indexIncomplete: false,
+        searchBoxKey: 0,
     };
 
     private onRoomTimeline = (
@@ -129,7 +170,10 @@ class FilePanel extends React.Component<IProps, IState> {
         // We do this only for encrypted rooms and if an event index exists,
         // this could be made more general in the future or the filter logic
         // could be fixed.
-        if (EventIndexPeg.get() !== null) {
+        const eventIndex = EventIndexPeg.get();
+        if (eventIndex !== null) {
+            this.subscribedIndex = eventIndex;
+            eventIndex.on("changedCheckpoint", this.onIndexChanged);
             client.on(RoomEvent.Timeline, this.onRoomTimeline);
             client.on(MatrixEventEvent.Decrypted, this.onEventDecrypted);
         }
@@ -137,15 +181,46 @@ class FilePanel extends React.Component<IProps, IState> {
 
     public componentWillUnmount(): void {
         this.unmounted = true;
+        this.indexCheckGeneration += 1;
         const client = MatrixClientPeg.get();
         if (client === null) return;
 
-        if (!client.isRoomEncrypted(this.props.roomId)) return;
-
-        if (EventIndexPeg.get() !== null) {
+        if (this.subscribedIndex !== null) {
             client.removeListener(RoomEvent.Timeline, this.onRoomTimeline);
             client.removeListener(MatrixEventEvent.Decrypted, this.onEventDecrypted);
+            this.subscribedIndex.removeListener("changedCheckpoint", this.onIndexChanged);
+            this.subscribedIndex = null;
         }
+    }
+
+    private onIndexChanged = (): void => {
+        void this.refreshIndexIncomplete();
+    };
+
+    private async computeIndexIncomplete(roomId: string): Promise<boolean> {
+        const client = MatrixClientPeg.safeGet();
+        if (!client.isRoomEncrypted(roomId)) return false;
+
+        const eventIndex = EventIndexPeg.get();
+        if (eventIndex === null) return true;
+
+        const { crawlingRooms } = eventIndex.crawlingRooms();
+        if (isIndexIncompleteForSearch({ scope: SearchScope.Room, roomId, crawlingRooms })) {
+            return true;
+        }
+        try {
+            return (await eventIndex.isRoomIndexed(roomId)) === false;
+        } catch (error) {
+            logger.warn("Failed to determine whether the room is indexed", error);
+            return false;
+        }
+    }
+
+    private async refreshIndexIncomplete(): Promise<void> {
+        const generation = ++this.indexCheckGeneration;
+        const incomplete = await this.computeIndexIncomplete(this.props.roomId);
+        if (this.unmounted || generation !== this.indexCheckGeneration) return;
+        this.setState({ indexIncomplete: incomplete });
     }
 
     public async fetchFileEventsServer(room: Room): Promise<EventTimelineSet> {
@@ -191,6 +266,52 @@ class FilePanel extends React.Component<IProps, IState> {
         this.setState({ narrow });
     };
 
+    private readonly eventFilter = (event: MatrixEvent): boolean => matchesFileFilters(event, this.state.filters);
+
+    private readonly onTimelineEventsChange = (info: TimelinePanelEventsInfo): void => {
+        this.setState({
+            loadedEvents: info.loadedEvents,
+            canBackPaginate: info.canBackPaginate,
+            backPaginating: info.backPaginating,
+            timelineLoading: info.timelineLoading,
+        });
+    };
+
+    private setFilters(patch: Partial<FilePanelFilterState>): void {
+        this.setState((prev) => ({ filters: { ...prev.filters, ...patch } }));
+    }
+
+    private readonly onSearchChange = (query: string): void => {
+        this.setFilters({ query });
+    };
+
+    private readonly onSearchCleared = (): void => {
+        this.setFilters({ query: "" });
+    };
+
+    private readonly onCategoryChange = (category: FilePanelCategory): void => {
+        this.setFilters({ category });
+    };
+
+    private readonly onFromDateChange = (ev: React.ChangeEvent<HTMLInputElement>): void => {
+        this.setFilters({ fromDate: ev.currentTarget.value || null });
+    };
+
+    private readonly onToDateChange = (ev: React.ChangeEvent<HTMLInputElement>): void => {
+        this.setFilters({ toDate: ev.currentTarget.value || null });
+    };
+
+    private readonly onSenderChange = (optionId: string): void => {
+        this.setFilters({ senderId: optionId === ALL_SENDERS_OPTION_ID ? null : optionId });
+    };
+
+    private readonly clearFilters = (): void => {
+        this.setState((prev) => ({
+            filters: { ...DEFAULT_FILE_PANEL_FILTERS },
+            searchBoxKey: prev.searchBoxKey + 1,
+        }));
+    };
+
     public async updateTimelineSet(roomId: string): Promise<void> {
         const client = MatrixClientPeg.safeGet();
         const room = client.getRoom(roomId);
@@ -218,13 +339,130 @@ class FilePanel extends React.Component<IProps, IState> {
                     await eventIndex.populateFileTimeline(timelineSet, timeline, room, 10);
                 }
 
-                this.setState({ timelineSet: timelineSet });
+                const indexIncomplete = await this.computeIndexIncomplete(roomId);
+                if (this.unmounted) return;
+                this.setState({ timelineSet: timelineSet, indexIncomplete });
             } catch (error) {
                 logger.error("Failed to get or create file panel filter", error);
             }
         } else {
             logger.error("Failed to add filtered timelineSet for FilePanel as no room!");
         }
+    }
+
+    private renderFilterBar(
+        visibleCount: number,
+        loadedCount: number,
+        unsearchableCount: number,
+        indexIncomplete: boolean,
+    ): React.ReactNode {
+        const { filters, loadedEvents } = this.state;
+        const status = getFilePanelFilterStatus({
+            filters,
+            loadedCount,
+            unsearchableCount,
+            canBackPaginate: this.state.canBackPaginate,
+            backPaginating: this.state.backPaginating,
+            timelineLoading: this.state.timelineLoading,
+            indexIncomplete,
+        });
+        if (!status.showFilterBar) return null;
+
+        const senders = getFileSenderOptions(loadedEvents);
+        // 使用 userId 作为稳定 option id，避免列表顺序变化后把筛选绑定到另一位发送者
+        const senderOptions: FilterDropdownOption<string>[] = [
+            { id: ALL_SENDERS_OPTION_ID, label: _t("file_panel|filter_all_senders") },
+            ...senders.map((sender) => ({
+                id: sender.userId,
+                label: sender.label,
+            })),
+        ];
+        const selectedSenderOptionId =
+            filters.senderId !== null && senders.some((sender) => sender.userId === filters.senderId)
+                ? filters.senderId
+                : ALL_SENDERS_OPTION_ID;
+
+        return (
+            <div className="mx_FilePanel_filters">
+                <div className="mx_FilePanel_searchRow">
+                    <SearchBox
+                        key={this.state.searchBoxKey}
+                        placeholder={_t("file_panel|search_placeholder")}
+                        aria-label={_t("file_panel|search_placeholder")}
+                        initialValue={filters.query}
+                        onSearch={this.onSearchChange}
+                        onCleared={this.onSearchCleared}
+                    />
+                    {hasActiveFileFilters(filters) && (
+                        <AccessibleButton kind="link_inline" onClick={this.clearFilters}>
+                            {_t("file_panel|clear_filters")}
+                        </AccessibleButton>
+                    )}
+                </div>
+                <FilterTabGroup<FilePanelCategory>
+                    name="file-panel-category"
+                    aria-label={_t("file_panel|filter_category")}
+                    value={filters.category}
+                    onFilterChange={this.onCategoryChange}
+                    tabs={[
+                        { id: "all", label: _t("file_panel|filter_all") },
+                        { id: "file", label: _t("file_panel|filter_files") },
+                        { id: "image", label: _t("file_panel|filter_images") },
+                        { id: "video", label: _t("file_panel|filter_videos") },
+                        { id: "audio", label: _t("file_panel|filter_audio") },
+                    ]}
+                />
+                <div className="mx_FilePanel_filterRow">
+                    <FilterDropdown
+                        id="file-panel-sender-filter"
+                        className="mx_FilePanel_senderFilter"
+                        label={_t("file_panel|filter_sender")}
+                        value={selectedSenderOptionId}
+                        options={senderOptions}
+                        onOptionChange={this.onSenderChange}
+                    />
+                    <label className="mx_FilePanel_dateField">
+                        <span>{_t("file_panel|filter_from_date")}</span>
+                        <input
+                            type="date"
+                            value={filters.fromDate ?? ""}
+                            onChange={this.onFromDateChange}
+                            aria-label={_t("file_panel|filter_from_date")}
+                        />
+                    </label>
+                    <label className="mx_FilePanel_dateField">
+                        <span>{_t("file_panel|filter_to_date")}</span>
+                        <input
+                            type="date"
+                            value={filters.toDate ?? ""}
+                            onChange={this.onToDateChange}
+                            aria-label={_t("file_panel|filter_to_date")}
+                        />
+                    </label>
+                </div>
+                <div className="mx_FilePanel_filterStatus" role="status">
+                    {status.loadingState === "files" && <span>{_t("file_panel|loading_files")}</span>}
+                    {status.loadingState === "older_files" && <span>{_t("file_panel|loading_older_files")}</span>}
+                    {status.showResultCount && (
+                        <span>
+                            {status.resultCountFiltered
+                                ? _t("file_panel|results_count_filtered", {
+                                      shown: visibleCount,
+                                      total: loadedCount,
+                                      count: loadedCount,
+                                  })
+                                : _t("file_panel|results_count", { count: loadedCount })}
+                        </span>
+                    )}
+                    {status.showMoreFilesHint && <span>{_t("file_panel|more_files_hint")}</span>}
+                    {status.showLoadedOnlyHint && <span>{_t("file_panel|filters_on_loaded_only")}</span>}
+                    {status.showIndexIncompleteHint && <span>{_t("file_panel|index_incomplete_hint")}</span>}
+                    {status.showUnsearchableHint && (
+                        <span>{_t("file_panel|unsearchable_files", { count: unsearchableCount })}</span>
+                    )}
+                </div>
+            </div>
+        );
     }
 
     public render(): React.ReactNode {
@@ -264,15 +502,41 @@ class FilePanel extends React.Component<IProps, IState> {
 
         // wrap a TimelinePanel with the jump-to-event bits turned off.
 
-        const emptyState = (
+        const hasFilters = hasActiveFileFilters(this.state.filters);
+        const loadedCount = this.state.loadedEvents.length;
+        const visibleCount = filterFileEvents(this.state.loadedEvents, this.state.filters).length;
+        const unsearchableCount = countUnsearchableFileEvents(this.state.loadedEvents);
+        const isRoomEncrypted = this.noRoom ? false : MatrixClientPeg.safeGet().isRoomEncrypted(this.props.roomId);
+        const eventIndex = EventIndexPeg.get();
+        const indexIncomplete =
+            isRoomEncrypted &&
+            eventIndex !== null &&
+            (this.state.indexIncomplete || eventIndex.crawlingRooms().crawlingRooms.has(this.props.roomId));
+        const encryptedHistoryIncomplete = isRoomEncrypted && (eventIndex === null || indexIncomplete);
+        const emptyState = hasFilters ? (
+            <div className="mx_FilePanel_noResults">
+                <EmptyState
+                    Icon={FilesIcon}
+                    title={_t("file_panel|no_results_heading")}
+                    description={_t("file_panel|no_results_description")}
+                />
+                <AccessibleButton kind="link_inline" onClick={this.clearFilters}>
+                    {_t("file_panel|clear_filters")}
+                </AccessibleButton>
+            </div>
+        ) : encryptedHistoryIncomplete ? (
+            <EmptyState
+                Icon={FilesIcon}
+                title={_t("file_panel|encrypted_empty_heading")}
+                description={_t("file_panel|encrypted_empty_description")}
+            />
+        ) : (
             <EmptyState
                 Icon={FilesIcon}
                 title={_t("file_panel|empty_heading")}
                 description={_t("file_panel|empty_description")}
             />
         );
-
-        const isRoomEncrypted = this.noRoom ? false : MatrixClientPeg.safeGet().isRoomEncrypted(this.props.roomId);
 
         if (this.state.timelineSet) {
             return (
@@ -290,6 +554,7 @@ class FilePanel extends React.Component<IProps, IState> {
                     >
                         <Measured sensor={this.card} onMeasurement={this.onMeasurement} />
                         <SearchWarning isRoomEncrypted={isRoomEncrypted} kind={WarningKind.Files} />
+                        {this.renderFilterBar(visibleCount, loadedCount, unsearchableCount, indexIncomplete)}
                         <EventPresentationContextProvider layout={Layout.Group}>
                             <TimelinePanel
                                 manageReadReceipts={false}
@@ -300,6 +565,10 @@ class FilePanel extends React.Component<IProps, IState> {
                                 onPaginationRequest={this.onPaginationRequest}
                                 empty={emptyState}
                                 layout={Layout.Group}
+                                permalinkCreator={this.props.permalinkCreator}
+                                eventFilter={this.eventFilter}
+                                pauseBackPagination={hasFilters}
+                                onEventsChange={this.onTimelineEventsChange}
                             />
                         </EventPresentationContextProvider>
                     </BaseCard>

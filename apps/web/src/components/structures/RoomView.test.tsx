@@ -1275,6 +1275,246 @@ describe("RoomView", () => {
 
             await expect(findByPlaceholderText("Search messages…")).resolves.toHaveValue("search term");
         });
+
+        it("re-runs the search with active filters and resets pagination when a filter changes", async () => {
+            room.getMyMembership = vi.fn().mockReturnValue(KnownMembership.Join);
+            cli.search.mockResolvedValue({
+                search_categories: {
+                    room_events: { count: 0, results: [], highlights: [], next_batch: "cursor-1" },
+                },
+            } as any);
+            cli.processRoomEventsSearch.mockImplementation((searchResults: any, response: any) => {
+                searchResults.next_batch = response.search_categories.room_events.next_batch;
+                searchResults.count = response.search_categories.room_events.count;
+                return searchResults;
+            });
+
+            const roomViewRef = createRef<RoomView>();
+            await mountRoomView(roomViewRef);
+            await waitFor(() => expect(roomViewRef.current).toBeTruthy());
+
+            act(() =>
+                defaultDispatcher.dispatch({
+                    action: Action.FocusMessageSearch,
+                    initialText: "hello",
+                }),
+            );
+
+            await waitFor(() => expect(cli.search).toHaveBeenCalledTimes(1));
+            const firstSearchId = roomViewRef.current!.state.search!.searchId;
+            expect(cli.search.mock.calls[0][0]).not.toHaveProperty("next_batch");
+
+            // 打开筛选面板并勾选消息类型
+            fireEvent.click(await screen.findByRole("button", { name: "Filters" }));
+            fireEvent.click(await screen.findByRole("checkbox", { name: "Image" }));
+
+            await waitFor(() => expect(cli.search).toHaveBeenCalledTimes(2));
+            const secondCall = cli.search.mock.calls[1][0];
+            expect(secondCall).not.toHaveProperty("next_batch");
+            expect(secondCall.body.search_categories.room_events.filter).toEqual({
+                limit: 10,
+                rooms: [room.roomId],
+                msgtypes: ["m.image"],
+            });
+            // 新搜索使用新的 searchId，旧分页 cursor 不会沿用
+            expect(roomViewRef.current!.state.search!.searchId).not.toBe(firstSearchId);
+            expect(roomViewRef.current!.state.search!.filters).toEqual({
+                sender: "",
+                msgtypes: ["m.image"],
+                dateFrom: null,
+                dateTo: null,
+            });
+        });
+
+        it("aborts the previous in-flight request when a filter changes", async () => {
+            room.getMyMembership = vi.fn().mockReturnValue(KnownMembership.Join);
+            vi.mocked(cli.search).mockImplementation(((_opts: unknown, signal?: AbortSignal) => {
+                return new Promise((_resolve, reject) => {
+                    signal?.addEventListener("abort", () =>
+                        reject(new DOMException("signal is aborted without reason", "AbortError")),
+                    );
+                });
+            }) as never);
+
+            const roomViewRef = createRef<RoomView>();
+            await mountRoomView(roomViewRef);
+            await waitFor(() => expect(roomViewRef.current).toBeTruthy());
+
+            act(() =>
+                defaultDispatcher.dispatch({
+                    action: Action.FocusMessageSearch,
+                    initialText: "hello",
+                }),
+            );
+
+            await waitFor(() => expect(cli.search).toHaveBeenCalledTimes(1));
+            const firstSignal = cli.search.mock.calls[0][1]!;
+            expect(firstSignal.aborted).toBe(false);
+
+            fireEvent.click(await screen.findByRole("button", { name: "Filters" }));
+            fireEvent.click(await screen.findByRole("checkbox", { name: "Image" }));
+
+            await waitFor(() => expect(cli.search).toHaveBeenCalledTimes(2));
+            expect(firstSignal.aborted).toBe(true);
+        });
+
+        it("resets filters when editing an event closes search and starts clean on reopen", async () => {
+            room.getMyMembership = vi.fn().mockReturnValue(KnownMembership.Join);
+            cli.search.mockResolvedValue({
+                search_categories: { room_events: { count: 0, results: [], highlights: [] } },
+            } as any);
+            cli.processRoomEventsSearch.mockImplementation((searchResults: any, response: any) => {
+                searchResults.count = response.search_categories.room_events.count;
+                return searchResults;
+            });
+
+            const roomViewRef = createRef<RoomView>();
+            await mountRoomView(roomViewRef);
+            await waitFor(() => expect(roomViewRef.current).toBeTruthy());
+
+            act(() =>
+                defaultDispatcher.dispatch({
+                    action: Action.FocusMessageSearch,
+                    initialText: "hello",
+                }),
+            );
+            await waitFor(() => expect(cli.search).toHaveBeenCalledTimes(1));
+
+            fireEvent.click(await screen.findByRole("button", { name: "Filters" }));
+            fireEvent.click(await screen.findByRole("checkbox", { name: "Image" }));
+            await waitFor(() => expect(cli.search).toHaveBeenCalledTimes(2));
+            expect(roomViewRef.current!.state.searchFilters).toEqual({
+                sender: "",
+                msgtypes: ["m.image"],
+                dateFrom: null,
+                dateTo: null,
+            });
+
+            const controller = roomViewRef.current!.state.search!.abortController!;
+            const event = new MatrixEvent({
+                type: EventType.RoomMessage,
+                event_id: "$editEvent",
+                sender: cli.getSafeUserId(),
+                origin_server_ts: 1,
+                content: { body: "hi", msgtype: "m.text" },
+                room_id: room.roomId,
+            });
+            act(() =>
+                defaultDispatcher.dispatch({
+                    action: Action.EditEvent,
+                    event,
+                    timelineRenderingType: TimelineRenderingType.Search,
+                }),
+            );
+
+            await waitFor(() => expect(roomViewRef.current!.state.search).toBeUndefined());
+            expect(controller.signal.aborted).toBe(true);
+            expect(roomViewRef.current!.state.searchFilters).toEqual({
+                sender: "",
+                msgtypes: [],
+                dateFrom: null,
+                dateTo: null,
+            });
+
+            // 重新打开搜索应使用干净的默认筛选
+            act(() =>
+                defaultDispatcher.dispatch({
+                    action: Action.FocusMessageSearch,
+                    initialText: "again",
+                }),
+            );
+            await waitFor(() => expect(cli.search).toHaveBeenCalledTimes(3));
+            const thirdCall = cli.search.mock.calls[2][0];
+            expect(thirdCall.body.search_categories.room_events.filter).toEqual({
+                limit: 10,
+                rooms: [room.roomId],
+            });
+        });
+
+        it("resets filters when opening a search result closes search", async () => {
+            room.getMyMembership = vi.fn().mockReturnValue(KnownMembership.Join);
+            cli.search.mockResolvedValue({
+                search_categories: { room_events: { count: 0, results: [], highlights: [] } },
+            } as any);
+            cli.processRoomEventsSearch.mockImplementation((searchResults: any, response: any) => {
+                searchResults.count = response.search_categories.room_events.count;
+                return searchResults;
+            });
+
+            const roomViewRef = createRef<RoomView>();
+            await mountRoomView(roomViewRef);
+            await waitFor(() => expect(roomViewRef.current).toBeTruthy());
+
+            act(() =>
+                defaultDispatcher.dispatch({
+                    action: Action.FocusMessageSearch,
+                    initialText: "hello",
+                }),
+            );
+            await waitFor(() => expect(cli.search).toHaveBeenCalledTimes(1));
+
+            fireEvent.click(await screen.findByRole("button", { name: "Filters" }));
+            fireEvent.click(await screen.findByRole("checkbox", { name: "Image" }));
+            await waitFor(() => expect(cli.search).toHaveBeenCalledTimes(2));
+
+            const controller = roomViewRef.current!.state.search!.abortController!;
+            // 模拟点击搜索结果：initialEventId 变化触发 onRoomViewStoreUpdate 中的关闭分支
+            act(() => roomViewRef.current!.setState({ initialEventId: "$oldEvent" }));
+            await act(async () => {
+                await (roomViewRef.current as any).onRoomViewStoreUpdate();
+            });
+
+            expect(roomViewRef.current!.state.search).toBeUndefined();
+            expect(controller.signal.aborted).toBe(true);
+            expect(roomViewRef.current!.state.searchFilters).toEqual({
+                sender: "",
+                msgtypes: [],
+                dateFrom: null,
+                dateTo: null,
+            });
+        });
+
+        it("keeps the previous count on pagination error and ignores stale search updates", async () => {
+            room.getMyMembership = vi.fn().mockReturnValue(KnownMembership.Join);
+            cli.search.mockResolvedValue({
+                search_categories: { room_events: { count: 3, results: [], highlights: [] } },
+            } as any);
+            cli.processRoomEventsSearch.mockImplementation((searchResults: any, response: any) => {
+                searchResults.count = response.search_categories.room_events.count;
+                return searchResults;
+            });
+
+            const roomViewRef = createRef<RoomView>();
+            await mountRoomView(roomViewRef);
+            await waitFor(() => expect(roomViewRef.current).toBeTruthy());
+
+            act(() =>
+                defaultDispatcher.dispatch({
+                    action: Action.FocusMessageSearch,
+                    initialText: "hello",
+                }),
+            );
+            await waitFor(() => expect(roomViewRef.current!.state.search?.count).toBe(3));
+            const searchId = roomViewRef.current!.state.search!.searchId;
+
+            act(() => {
+                (roomViewRef.current as any).onSearchUpdate(searchId, false, null, new Error("Pagination failed"));
+            });
+            expect(roomViewRef.current!.state.search!.count).toBe(3);
+            expect(roomViewRef.current!.state.search!.error).toHaveProperty("message", "Pagination failed");
+
+            // 过期 searchId 的更新被忽略
+            act(() => {
+                (roomViewRef.current as any).onSearchUpdate(
+                    searchId - 1,
+                    false,
+                    { count: 99, results: [], highlights: [] },
+                    null,
+                );
+            });
+            expect(roomViewRef.current!.state.search!.count).toBe(3);
+            expect(roomViewRef.current!.state.search!.error).toHaveProperty("message", "Pagination failed");
+        });
     });
 
     // Regression test for https://github.com/element-hq/element-web/issues/29072

@@ -17,6 +17,7 @@ import {
     EventType,
     type MatrixClient,
     MatrixEvent,
+    MatrixEventEvent,
     PendingEventOrdering,
     RelationType,
     Room,
@@ -491,6 +492,83 @@ describe("TimelinePanel", () => {
 
             await waitFor(() => expectEvents(container, [events[0], events[1]]));
         });
+    });
+
+    it("does not back-paginate while a local event filter pauses pagination", async () => {
+        const [client, room, events] = setupTestData();
+        const [timeline, timelineSet] = mkTimeline(room, events.slice(1, 2));
+        setupPagination(client, timeline, events.slice(0, 1), null);
+        const onPaginationRequest = vi.fn().mockResolvedValue(true);
+
+        await withScrollPanelMountSpy(async (mountSpy) => {
+            const { container } = render(
+                <TimelinePanel
+                    {...getProps(room, events)}
+                    timelineSet={timelineSet}
+                    eventFilter={(event) => event.getId() === events[1].getId()}
+                    pauseBackPagination={true}
+                    onPaginationRequest={onPaginationRequest}
+                />,
+                clientAndSDKContextRenderOptions(client, sdkContext),
+            );
+
+            await waitFor(() => expectEvents(container, [events[1]]));
+
+            const scrollPanel = mountSpy.mock.contexts[0] as ScrollPanel;
+            await expect(scrollPanel.props.onFillRequest!(true)).resolves.toBe(false);
+            expect(onPaginationRequest).not.toHaveBeenCalled();
+        });
+    });
+
+    it("shows the filtered empty state and skips automatic pagination when filters hide all events", async () => {
+        const [client, room, events] = setupTestData();
+        const [timeline, timelineSet] = mkTimeline(room, events.slice(1, 2));
+        setupPagination(client, timeline, events.slice(0, 1), null);
+        const paginateSpy = vi.mocked(client).paginateEventTimeline;
+
+        render(
+            <TimelinePanel
+                {...getProps(room, events)}
+                timelineSet={timelineSet}
+                eventFilter={() => false}
+                pauseBackPagination={true}
+                empty={<div data-testid="filtered-empty">No matching files</div>}
+            />,
+            clientAndSDKContextRenderOptions(client, sdkContext),
+        );
+
+        expect(await screen.findByTestId("filtered-empty")).toBeInTheDocument();
+        await flushPromises();
+        expect(paginateSpy).not.toHaveBeenCalled();
+    });
+
+    it("notifies the host when events are replaced or redacted", async () => {
+        const [client, room, events] = setupTestData();
+        const [, timelineSet] = mkTimeline(room, events);
+        const onEventsChange = vi.fn();
+
+        const { container } = render(
+            <TimelinePanel
+                {...getProps(room, events)}
+                timelineSet={timelineSet}
+                eventFilter={() => true}
+                onEventsChange={onEventsChange}
+            />,
+            clientAndSDKContextRenderOptions(client, sdkContext),
+        );
+
+        await waitFor(() => expectEvents(container, events));
+        onEventsChange.mockClear();
+
+        await act(async () => {
+            client.emit(MatrixEventEvent.Replaced, events[0]);
+        });
+        expect(onEventsChange).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+            client.emit(RoomEvent.Redaction, events[1], room);
+        });
+        expect(onEventsChange).toHaveBeenCalledTimes(2);
     });
 
     it("unpaginates", async () => {
